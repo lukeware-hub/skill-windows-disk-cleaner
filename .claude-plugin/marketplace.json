@@ -1,0 +1,5 @@
+{
+  "name": "windows-disk-cleaner",
+  "owner": { "name": "lukeware-hub" },
+  "plugins": [{ "name": "windows-disk-cleaner", "source": "./" }]
+}

@@ -1,0 +1,286 @@
+---
+name: windows-disk-cleaner
+description: Safely analyze and free disk space on Windows 11 - temp files, Windows Update leftovers, error reports, crash dumps, old logs, Recycle Bin, browser/app/developer caches for every user profile, plus user-supplied custom folders. Diagnose, classify risk (Safe / Attention / Critical), report, ask for explicit approval, then delete only approved items with a full audit log. Use whenever the user asks to clean the disk, free space, "limpar disco", "liberar espaço", "limpar temp", "disco cheio", "C: cheio", "o que posso apagar", "analisar disco", "espaço em disco", "pouco espaço", "limpar cache", remove caches/temporary files, or check what can be deleted on Windows - even if they do not name this skill.
+argument-hint: "[help | analisar | limpar seguros | limpar <ids> | simular <ids> | detalhar <id> | pasta <caminho> | status | relatório]"
+---
+
+# Windows 11 Disk Cleaner
+
+Free as much space as possible **without ever compromising Windows 11 or user data**.
+Windows integrity beats reclaimed space, every time. When in doubt, do not delete.
+
+**Golden rule - survey, announce the gain, confirm. Always.** Before ANY action that changes the disk
+(file deletion, Recycle Bin, DISM, Delivery Optimization), first run the survey, tell the user
+exactly which items will be touched and **how much space each one and the total will free**,
+then get an explicit confirmation for that exact list. No confirmation, no action - including
+on re-runs, retries and "just the rest". A new plan or a changed selection needs a new estimate
+and a new confirmation.
+
+**Always offer autocomplete for the next step.** Every reply under this skill ends with next-step
+suggestions picked for the current stage (see "Phrase suggestions" below), in the session language,
+matching what the skill can actually do at that point:
+- **Harness with a choice tool** (Claude Code `AskUserQuestion`, or any equivalent): when the reply
+  ends waiting for the user, present 2-4 suggestions as clickable options. The harness always adds a
+  free-text "Other", so the user can still type anything. Do not open a choice dialog while a
+  background survey is running - use the text block then.
+- **Always, in every harness** (fallback and for terminals without a choice tool): also print a
+  "Você pode pedir:" block with 3-5 quoted, copy-paste-ready phrases.
+- Slash-command autocomplete: the `argument-hint` in the frontmatter shows the short commands
+  after `/windows-disk-cleaner` in Claude Code; harnesses that ignore that field just skip it.
+
+## Short commands (`/windows-disk-cleaner <args>`)
+
+Map the arguments (any language, typos tolerated) to the workflow. Every command that would change
+the disk still goes through survey + estimate + confirmation.
+
+| Args | Action |
+|---|---|
+| `help`, `ajuda`, `?` | Print the help text below (in the session language) and do nothing else - no scripts, no survey. |
+| *(empty)*, `analisar`, `scan` | Steps 1-3 (survey + report). Right after launching, return the status in the same reply (see "Status after launch"). |
+| `limpar seguros`, `safe` | Estimate for every Safe item (`-ApproveAllSafe`), then ask to confirm. Needs a current plan; run the survey first if none exists. |
+| `limpar <ids>` e.g. `limpar 1,6,8` | Estimate for those Ids, then ask to confirm. |
+| `simular <ids>`, `dry-run <ids>` | `-DryRun` for those Ids (changes nothing). |
+| `detalhar <id>` | Explain the item: path, size, files, risk, note, top sub-folders (read-only). |
+| `pasta <caminho>[, <caminho>]` | Survey only those paths (`-SkipBuiltIn -CustomPath`). |
+| `status` | Progress of a running survey/cleanup, or the latest run folder. |
+| `relatório`, `report` | Re-show the latest `report.md` / `result.json` from `%LOCALAPPDATA%\WindowsDiskCleaner\runs`. |
+| anything else | Treat as a natural-language request under this skill. |
+
+The latest plan is the newest `runs\*\plan.json`; if it is older than 1 hour, say so and offer a new survey.
+
+### Help text (`/windows-disk-cleaner help`)
+
+Show this as-is (translate if the session language is not pt-BR), then add the usual next-step
+suggestions. If a survey is running or a plan exists, add one line saying so (run folder, age).
+
+```
+Windows Disk Cleaner - comandos
+
+Nada é apagado sem: levantamento -> estimativa de ganho -> sua confirmação.
+
+/windows-disk-cleaner help
+    Mostra esta ajuda. Não executa nada.
+
+/windows-disk-cleaner analisar            (ou sem argumento)
+    Levantamento só leitura: discos, temporários do Windows e de todos os usuários,
+    Windows Update, relatórios de erro, crash dumps, logs antigos, Lixeira, caches de
+    navegadores, apps e ferramentas de dev. Gera relatório com Id, tamanho e risco
+    (Seguro / Atenção / Crítico) de cada item. Pode levar vários minutos.
+
+/windows-disk-cleaner limpar seguros
+    Calcula quanto os itens Seguros vão liberar e pede confirmação. Só apaga depois do "sim".
+    Lixeira, crash dumps e pastas pessoais nunca entram aqui.
+
+/windows-disk-cleaner limpar 1,6,8
+    Mesmo fluxo, só para os Ids escolhidos do relatório. Itens Críticos são sempre recusados.
+
+/windows-disk-cleaner simular 1,6,8
+    Dry-run: mostra arquivo por arquivo o que seria apagado. Não apaga nada.
+
+/windows-disk-cleaner detalhar 6
+    Explica um item: caminho, tamanho, quantidade de arquivos, risco, impacto e
+    subpastas que mais ocupam. Só leitura.
+
+/windows-disk-cleaner pasta D:\builds, E:\tmp
+    Analisa só essas pastas: existência, tipos de arquivo, programas/serviços que usam,
+    risco e espaço recuperável. Exclusão só com aprovação item a item.
+
+/windows-disk-cleaner status
+    Andamento do levantamento/limpeza em execução, ou a última execução.
+
+/windows-disk-cleaner relatório
+    Mostra de novo o último relatório e o resultado da última limpeza.
+
+Também funciona em linguagem natural: "limpar disco", "liberar espaço", "C: cheio",
+"o que posso apagar?", "analisar a pasta D:\builds".
+
+Nunca apagados: C:\Windows (exceto Temp/Update/dumps/logs), Program Files, boot e
+recuperação, registro, pagefile/hiberfil, credenciais, .ssh e dados pessoais sem aprovação.
+Logs de auditoria: %LOCALAPPDATA%\WindowsDiskCleaner\runs\<data>\
+```
+
+All file operations go through the scripts in `scripts/`. Do not improvise `Remove-Item -Recurse`,
+`del /s`, `rd /s` or similar against system or user folders - the scripts carry the protection list,
+the symlink/junction guard and the audit log; ad-hoc commands bypass all of that.
+
+## Files
+
+| File | Role |
+|---|---|
+| `scripts/Invoke-DiskAnalysis.ps1` | Steps 1-3. **Read-only.** Builds `plan.json`, `report.md`, `audit.csv`. |
+| `scripts/Invoke-DiskCleanup.ps1` | Steps 5-6. Executes only approved plan Ids. Supports `-DryRun`. |
+| `scripts/DiskCleaner.Common.psm1` | Safety layer: protection lists, per-file gate, safe walker, audit log. |
+| `scripts/DiskCleaner.Targets.ps1` | Built-in catalog of cleanup targets (edit here to add targets). |
+
+Run output lands in `%LOCALAPPDATA%\WindowsDiskCleaner\runs\<timestamp>\` unless `-OutDir` is given.
+
+## Invocation rules
+
+- Always call through `pwsh -NoProfile -Command "& '<script>' ..."` (or `&` in an existing pwsh).
+  `pwsh -File` does **not** bind arrays, so `-CustomPath a,b` and `-Approve 1,2,3` break with it.
+- Prefer an elevated shell. Not elevated: system folders and other users are skipped (reported, not forced).
+  Never try to elevate, take ownership, or change ACLs to get around this - tell the user instead.
+- Analysis can take many minutes when `%TEMP%` or caches hold hundreds of thousands of files.
+  Run it with `run_in_background` and wait for the completion notice; do not start a second copy.
+
+## Workflow
+
+### Step 1-3 - Diagnosis, analysis, report (no approval needed, read-only)
+
+```powershell
+$s = "<this skill's base directory>\scripts"   # the directory that contains this SKILL.md (shown when the skill loads)
+pwsh -NoProfile -Command "& '$s\Invoke-DiskAnalysis.ps1'"
+# with custom paths from the user:
+pwsh -NoProfile -Command "& '$s\Invoke-DiskAnalysis.ps1' -CustomPath 'D:\old-builds','C:\Users\me\Downloads\isos'"
+# also measure the component store (slow, admin):
+pwsh -NoProfile -Command "& '$s\Invoke-DiskAnalysis.ps1' -AnalyzeComponentStore"
+```
+
+Custom paths only: add `-SkipBuiltIn`. The script prints `PLAN=` and `REPORT=` paths at the end.
+
+#### Status after launch (mandatory for `analisar`, `scan`, `pasta` and natural-language survey requests)
+
+Do not end the turn with only "survey started". In the same reply, right after launching the
+background survey:
+1. Read the last lines of the background task output file (the survey's own output, not a new copy)
+   and the newest `runs\<timestamp>\` folder (file names, sizes, last write time).
+2. Report the status like the `status` command does: current stage (`[1/3] Diagnosis`,
+   `[2/3] Analysis`, `[3/3] Report`), start time and elapsed time, run folder, and the disk table
+   if the diagnosis already printed it (size, free, free %, with a note when free space is low).
+3. Say that nothing was deleted and that the full report comes when the survey finishes.
+
+If the first read happens before the script has printed anything, report "starting" with the run
+folder (if already created) instead of waiting or sleeping. Then end the turn with the
+"Survey running" suggestions (text block only, no choice dialog). When the completion notice
+arrives, present the full report as described below.
+
+Read `report.md` and present it to the user in the session language:
+1. Disk table (size, free, free %).
+2. Items grouped **Safe / Attention / Critical**, sorted by size, each with its **Id**, path, size, file
+   count and the note. Merge tiny items (< 1 MB) into one line per category to keep it readable.
+3. Totals for Safe and Attention, with the warning that real results are lower (files in use are skipped).
+4. Report-only items (Windows.old, pagefile, hiberfil, protected custom paths) with the native way to
+   handle them, if any - never as something the skill will delete.
+
+Add your own judgement where it helps: e.g. a huge `%TEMP%` usually comes from one app - say which
+sub-folder dominates if you can see it; browser caches only clear fully with the browser closed; dev
+caches (npm, pip, yarn, NuGet) mean slower first build/install afterwards.
+
+### Step 4 - Authorization (mandatory)
+
+Never run `Invoke-DiskCleanup.ps1` without explicit approval in the conversation for **these Ids**.
+- Ask with `AskUserQuestion` (multi-select): "All Safe items", Attention items worth offering
+  individually (Recycle Bin, Windows Update downloads, component store, dev caches, crash dumps),
+  and "Dry-run first".
+- Recycle Bin, crash dumps, custom paths and anything in user data folders (Desktop, Documents,
+  Downloads, OneDrive...) need **individual** approval naming the item - "all Safe" never covers them.
+- Approval from a previous run or plan does not carry over to a new plan.
+- If the user asks to delete something classified Critical, refuse and explain the native alternative.
+
+### Step 5 - Gain estimate + final confirmation, then execution
+
+1. Run the cleanup script **without** `-Confirmed`. It changes nothing; it prints the selected items,
+   refused items and `ESTIMATE_BYTES` (expected gain).
+2. Show the user: each item with its expected gain, the total, and the reminder that the real gain can
+   be lower. Ask "Confirma a limpeza que deve liberar ~X?" with `AskUserQuestion`.
+3. Only after an explicit "yes" for that estimate, run the same command with `-Confirmed`.
+
+```powershell
+pwsh -NoProfile -Command "& '$s\Invoke-DiskCleanup.ps1' -PlanPath '<PLAN>' -Approve 1,6,8"              # estimate only
+pwsh -NoProfile -Command "& '$s\Invoke-DiskCleanup.ps1' -PlanPath '<PLAN>' -Approve 1,6,8 -DryRun"      # optional per-file preview
+pwsh -NoProfile -Command "& '$s\Invoke-DiskCleanup.ps1' -PlanPath '<PLAN>' -Approve 1,6,8 -Confirmed"   # after confirmation
+```
+
+`-ApproveAllSafe` selects every Safe item; it still needs the estimate + confirmation round.
+
+Long runs (big temp, DISM): `run_in_background`, then wait. If the script prints `ABORTED:`,
+stop, show the reason from `audit.csv`, and do not retry until the cause is understood.
+
+### Step 6 - Validation and final report
+
+From the script output and `result.json`, report per item: status, files deleted, bytes freed,
+files skipped and why (group `audit.csv` by `Reason`), plus disk free space before/after.
+Explain the difference between "sum of deleted files" and the measured free-space delta (other
+processes write to the disk meanwhile; DISM/Recycle Bin are measured only by the delta).
+Give the paths of `audit.csv`, `report.md` and `result.json`.
+
+## What the scripts guarantee
+
+- **Protected (Critical, never deleted, never recursed for deletion):** the whole `C:\Windows` tree
+  (System32, SysWOW64, WinSxS, SystemApps, Installer, servicing, DriverStore, Boot, registry hives...)
+  except a short allowlist; `Program Files`, `Program Files (x86)`; `ProgramData\Microsoft` except WER
+  queues; System Volume Information, Recovery, `$WinREAgent`, EFI/boot files, `Config.Msi`;
+  `pagefile.sys`, `hiberfil.sys`, `swapfile.sys`; `$Recycle.Bin` and `Windows.old` (native only);
+  per user: NTUSER/UsrClass hives, Credentials, Protect (DPAPI), Vault, certificates, WebCache,
+  `AppData\Local\Packages`, `.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`;
+  any drive root and any **ancestor** of a protected path (e.g. `C:\Users`).
+- **Deletion allowlist under protected roots:** `Windows\Temp`, `SoftwareDistribution\Download`,
+  `Minidump`, `LiveKernelReports`, `MEMORY.DMP`, rotated `Logs\CBS` / `Logs\DISM`, WER ReportArchive/Queue/Temp.
+- **User data** (profile root, Desktop, Documents, Downloads, Pictures, Videos, Music, OneDrive,
+  source/repos...) is never Safe; only deleted when the user approved that exact custom item.
+- Symlinks and junctions are never followed nor deleted; a root that is or passes through one is refused.
+- Each approved root is re-checked once before deletion (protection lists, including any protected
+  or personal folder inside it, and the symlink/junction chain). Every entry is then checked right
+  before deletion: still under the root, not a symlink/junction, not a reserved name (`nul`, `con`,
+  trailing dot/space). A file outside its approved root aborts the whole run.
+- File targets always run in parallel, one worker per top-level folder (`-ThrottleLimit`, default =
+  CPU count), so folders with millions of files finish in minutes instead of days.
+- Files in use, read-only/system files and access-denied files are skipped and logged, never forced.
+  No attribute changes, no ownership changes, no service stops, no process kills.
+- Temp targets only touch files older than 24 h; Windows Update downloads older than 10 days; logs 30 days.
+- Native mechanisms only for Windows components: `Clear-RecycleBin`, `Delete-DeliveryOptimizationCache`,
+  `DISM /Online /Cleanup-Image /StartComponentCleanup` (never `/ResetBase`).
+- Every analysed item and every file action is written to `audit.csv`
+  (`Timestamp,Phase,TargetId,Path,SizeBytes,Risk,Action,Result,Reason`).
+
+## Custom path classification
+
+`Invoke-DiskAnalysis.ps1 -CustomPath` checks existence, protection, reparse points, size, file-type
+breakdown, executables/libraries, config/data/document files, running processes whose image lives
+there and Windows services referencing it.
+- **Critical** (refused): protected/ancestor path, missing path, symlink/junction, or a running
+  program/service depends on it - suggest uninstalling the app properly instead.
+- **Safe**: only disposable types (`.tmp .log .dmp .etl .old .bak .chk`) and nothing using it.
+- **Attention**: everything else. Spell out the notes so the user can decide.
+
+Never classify a folder as disposable by its name alone. If a custom path looks like an app's data
+folder, say so and recommend the app's own cleanup or uninstall.
+
+## Phrase suggestions
+
+Pick 3-5 that fit the moment; adapt sizes, Ids and paths to the real report. Never suggest a
+phrase that would delete without the estimate + confirmation round, and never one for a Critical item.
+
+| Stage | Example phrases (pt-BR) |
+|---|---|
+| First contact / no survey yet | "/windows-disk-cleaner help" · "limpar disco" · "liberar espaço no C:" · "C: cheio, o que posso apagar?" · "analisar o disco sem apagar nada" · "analisar a pasta D:\builds" |
+| Survey running | "como está o levantamento?" · "o que está ocupando o %TEMP%?" |
+| Report shown | "limpar só os itens seguros" · "limpar os itens 1, 6 e 8" · "simular a limpeza antes (dry-run)" · "detalhar o item 6" · "por que o item 5 é crítico?" |
+| Estimate shown, waiting for confirmation | "confirmo, pode limpar" · "tirar o item 8 da lista" · "mostrar arquivo por arquivo antes" · "cancelar" |
+| After cleanup | "quanto espaço foi liberado?" · "mostrar o que foi pulado e por quê" · "limpar também o cache do npm" · "analisar de novo" · "como evitar que o disco encha de novo?" |
+| Report-only items present | "como remover o Windows.old com segurança?" · "vale desativar a hibernação?" · "como ativar o Sensor de Armazenamento?" |
+
+Clickable form (Claude Code): one `AskUserQuestion`, header "Próximo passo", options = the 2-4 best
+phrases for the stage (label = the phrase, description = what it does and the expected gain if known).
+
+Text form, always at the end of the reply:
+
+```
+Você pode pedir:
+- "limpar só os itens seguros"
+- "simular a limpeza antes (dry-run)"
+- "detalhar o item 6"
+```
+
+## Native options to mention (user runs or approves them explicitly)
+
+- `Windows.old`: Settings > System > Storage > Temporary files > Previous Windows installation(s).
+- Hibernation file: `powercfg /hibernate off` (disables hibernation and Fast Startup).
+- Page file size: System Properties > Advanced > Performance > Virtual memory.
+- Storage Sense: Settings > System > Storage > Storage Sense, for ongoing automatic cleanup.
+
+## Adding targets
+
+Edit `scripts/DiskCleaner.Targets.ps1`. A new `Files` target must point at a folder inside the
+allowlist or outside every protected root - otherwise the analysis reclassifies it as Critical
+automatically. Pick `MinAgeHours` conservatively and write a `Note` that explains the impact.
