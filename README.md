@@ -10,6 +10,9 @@ Nothing is deleted without this sequence: **survey, risk report, gain estimate, 
 - Recycle Bin
 - Browser, app and developer caches (npm, pip, yarn, NuGet and others)
 - Custom folders you point to (checked first: protection, symlinks, running programs, services)
+- Docker Desktop: stopped containers, unused images and build cache (local `desktop-linux` context only), plus long-idle local k3d/kind clusters
+- WSL2 distros: apt cache, old journal files, old `/tmp` files
+- Docker and WSL virtual disks (`.vhdx`): compacted so the space freed inside goes back to Windows
 
 Each item gets a risk class: **Safe**, **Attention** or **Critical**. Critical items are always refused.
 
@@ -93,9 +96,25 @@ Output of every run: `%LOCALAPPDATA%\WindowsDiskCleaner\runs\<timestamp>\` (`pla
 - Never deleted: `C:\Windows` (except Temp, Update downloads, dumps and old logs), Program Files, boot and recovery, registry hives, `pagefile.sys`, `hiberfil.sys`, credentials, `.ssh`, `.gnupg`, cloud CLI configs and personal data without approval.
 - Symlinks and junctions are never followed or deleted.
 - Every file is checked right before deletion. A file outside its approved root aborts the whole run.
-- Files in use, read-only and access-denied files are skipped, never forced. No ownership changes, no service stops, no process kills.
+- Files in use, read-only and access-denied files are skipped, never forced. No ownership changes, no service stops, no process kills (only an approved virtual disk compaction stops Docker Desktop gracefully and runs `wsl --shutdown`).
 - Temp files only if older than 24 h, Windows Update downloads older than 10 days, logs older than 30 days.
 - Windows components use native tools only: `Clear-RecycleBin`, `Delete-DeliveryOptimizationCache`, `DISM /StartComponentCleanup` (never `/ResetBase`).
+
+## Docker Desktop and WSL
+
+Cleaning inside Docker or a WSL distro frees space **inside its virtual disk only**. Windows gets that space back when the matching compaction item runs, so approve both together.
+
+| Item | What happens |
+| --- | --- |
+| Stopped containers | Removed one by one with `docker rm`. Cluster containers and volumes are kept. |
+| Unused images | `docker image prune -a`. Images used by any container are kept. |
+| Build cache | `docker builder prune -a`. The next build is slower. |
+| Local Kubernetes | k3d/kind clusters: running or stopped for less than 30 days are protected; older ones can be deleted with their own CLI after approval by name. Docker Desktop Kubernetes and minikube are report-only. |
+| Volumes | Listed with size. **Never deleted.** |
+| WSL system junk | `apt-get clean`, journal older than 7 days, `/tmp` files older than 24 h. Home folders are never touched. |
+| Compaction | Stops Docker Desktop through its own CLI, runs `wsl --shutdown`, then `Optimize-VHD` (fallback `diskpart compact vdisk`). If containers or distros are running, it pauses and asks first. Needs an Administrator shell. |
+
+Safety: Docker commands always use the local `desktop-linux` context and refuse remote contexts (ssh/tcp). By default the survey only measures engines that are already running; it starts Docker Desktop or a stopped distro only with `-InspectContainers`, after you agree. Do not start Docker when C: is almost full: its virtual disk grows.
 
 ## Troubleshooting
 
@@ -111,7 +130,7 @@ Output of every run: `%LOCALAPPDATA%\WindowsDiskCleaner\runs\<timestamp>\` (`pla
 .claude-plugin/        plugin and marketplace manifests
 skills/windows-disk-cleaner/
   SKILL.md             skill instructions
-  scripts/             analysis, cleanup, safety layer, target catalog
+  scripts/             analysis, cleanup, safety layer, target catalog, Docker/WSL module
 ```
 
 To add cleanup targets, edit `skills/windows-disk-cleaner/scripts/DiskCleaner.Targets.ps1`.

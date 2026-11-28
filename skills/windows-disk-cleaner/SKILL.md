@@ -111,6 +111,7 @@ the symlink/junction guard and the audit log; ad-hoc commands bypass all of that
 | `scripts/Invoke-DiskCleanup.ps1` | Steps 5-6. Executes only approved plan Ids. Supports `-DryRun`. |
 | `scripts/DiskCleaner.Common.psm1` | Safety layer: protection lists, per-file gate, safe walker, audit log. |
 | `scripts/DiskCleaner.Targets.ps1` | Built-in catalog of cleanup targets (edit here to add targets). |
+| `scripts/DiskCleaner.Containers.psm1` | Docker Desktop + WSL: local-context guard, cluster detection, WSL inside cleanup, VHDX compaction. |
 
 Run output lands in `%LOCALAPPDATA%\WindowsDiskCleaner\runs\<timestamp>\` unless `-OutDir` is given.
 
@@ -137,6 +138,35 @@ pwsh -NoProfile -Command "& '$s\Invoke-DiskAnalysis.ps1' -AnalyzeComponentStore"
 ```
 
 Custom paths only: add `-SkipBuiltIn`. The script prints `PLAN=` and `REPORT=` paths at the end.
+
+#### Docker Desktop and WSL
+
+The analysis also looks at Docker Desktop (context `desktop-linux` only) and WSL2 distros, unless
+`-SkipContainers` is passed. By default it only measures what is **already running**; stopped
+engines show just the virtual disk size with "gain unknown". When Docker or a distro is stopped and
+its `.vhdx` is big, offer `-InspectContainers` (starts Docker Desktop / the distro to measure,
+deletes nothing) - ask first, because starting Docker also starts containers with a restart policy,
+which write to the disk. **Never start Docker when C: has less than ~5 GB free:** its virtual disk
+grows and can fill C: completely. Free space with the Windows items first.
+
+Items it can produce:
+
+| Key | Method | Risk | What it does |
+|---|---|---|---|
+| `DOCKER-CONTAINERS` | DockerPrune | Attention | `docker rm` of stopped containers outside any cluster, one by one, re-listed at run time. Volumes kept. |
+| `DOCKER-IMAGES` | DockerPrune | Attention | `docker image prune -a -f`: every image no container uses. Next build/pull downloads again. |
+| `DOCKER-BUILDCACHE` | DockerPrune | Attention | `docker builder prune -a -f`. Next build is cold. |
+| `DOCKER-CLUSTER` | ClusterDelete or ReportOnly | Attention | Local k3d / kind cluster. Running = in use, protected. Stopped < 30 days = protected. Stopped >= 30 days = `k3d cluster delete` / `kind delete cluster`, **individual approval by name**. Docker Desktop Kubernetes and minikube: report only. |
+| `DOCKER-VOLUME` | ReportOnly | Attention | Volumes >= 100 MB with size and whether a container uses them. **Never deleted.** |
+| `DOCKER-RUNNING` / `DOCKER-INFO` | ReportOnly | - | What is running now / why Docker was not measured. |
+| `WSL-SYSCLEAN` | WslClean | Safe | Inside a distro, as root: `apt-get clean`, `journalctl --vacuum-time=7d`, `/tmp` + `/var/tmp` files older than 24 h, then `fstrim`. Never the user's home. Never inside `docker-desktop*`. |
+| `WSL-COMPACT` / `DOCKER-COMPACT` | VhdCompact | Attention | Trim, stop Docker Desktop via `docker desktop stop`, `wsl --shutdown`, then `Optimize-VHD -Mode Full` (fallback `diskpart compact vdisk`). Admin only. |
+
+When presenting the report, explain: cleaning inside Docker/WSL frees space **inside the virtual
+disk only**; C: gains nothing until the matching `*-COMPACT` item runs. Compaction item size = space
+already free inside the disk; add the inside items for the total. Big volumes (e.g. a
+docker-in-docker data volume) are usually the real space hog - point them out so the user can decide
+in the app that owns them.
 
 #### Status after launch (mandatory for `analisar`, `scan`, `pasta` and natural-language survey requests)
 
@@ -176,6 +206,9 @@ Never run `Invoke-DiskCleanup.ps1` without explicit approval in the conversation
   Downloads, OneDrive...) need **individual** approval naming the item - "all Safe" never covers them.
 - Approval from a previous run or plan does not carry over to a new plan.
 - If the user asks to delete something classified Critical, refuse and explain the native alternative.
+- Docker/WSL: offer "Docker lixo + imagens" together with `DOCKER-COMPACT`, and `WSL-SYSCLEAN` together
+  with its `WSL-COMPACT` (one without the other gives C: nothing). `DOCKER-CLUSTER` delete items need
+  individual approval naming the cluster. "All Safe" never includes Docker items or compaction.
 
 ### Step 5 - Gain estimate + final confirmation, then execution
 
@@ -192,6 +225,14 @@ pwsh -NoProfile -Command "& '$s\Invoke-DiskCleanup.ps1' -PlanPath '<PLAN>' -Appr
 ```
 
 `-ApproveAllSafe` selects every Safe item; it still needs the estimate + confirmation round.
+
+Docker/WSL in the estimate: the script prints NOTE lines when it will start Docker Desktop or run
+`wsl --shutdown`, and a WARNING when an inside cleanup has no matching compaction. Repeat those to
+the user in the confirmation question. If a `VhdCompact` item ends `Paused` with
+`NEEDS_SHUTDOWN_APPROVAL=<id>: containers: ...; WSL distros: ...`, something of the user's is running:
+ask with `AskUserQuestion` whether it may be stopped (name what will stop), and only on "yes" re-run
+**that Id** with `-Confirmed -AllowShutdown`. Never pass `-AllowShutdown` without that answer.
+Compaction of a 500 GB disk can take a long time: always `run_in_background`.
 
 Long runs (big temp, DISM): `run_in_background`, then wait. If the script prints `ABORTED:`,
 stop, show the reason from `audit.csv`, and do not retry until the cause is understood.
@@ -226,10 +267,17 @@ Give the paths of `audit.csv`, `report.md` and `result.json`.
 - File targets always run in parallel, one worker per top-level folder (`-ThrottleLimit`, default =
   CPU count), so folders with millions of files finish in minutes instead of days.
 - Files in use, read-only/system files and access-denied files are skipped and logged, never forced.
-  No attribute changes, no ownership changes, no service stops, no process kills.
+  No attribute changes, no ownership changes, no service stops, no process kills. Only exception:
+  an approved `VhdCompact` stops Docker Desktop through its own CLI and runs `wsl --shutdown`
+  (graceful, never killed), and restarts Docker Desktop afterwards if it was running before.
+- Docker: every command uses `--context desktop-linux`, refused unless that context is a local
+  `npipe://`; `DOCKER_HOST`/`DOCKER_CONTEXT` are cleared. Remote contexts (ssh/tcp, production)
+  are never touched. Running containers, their images, cluster containers and all volumes are
+  never removed. Cluster state is re-checked right before a cluster delete.
 - Temp targets only touch files older than 24 h; Windows Update downloads older than 10 days; logs 30 days.
 - Native mechanisms only for Windows components: `Clear-RecycleBin`, `Delete-DeliveryOptimizationCache`,
-  `DISM /Online /Cleanup-Image /StartComponentCleanup` (never `/ResetBase`).
+  `DISM /Online /Cleanup-Image /StartComponentCleanup` (never `/ResetBase`), `Optimize-VHD` /
+  `diskpart compact vdisk` for virtual disks (compacted, never deleted).
 - Every analysed item and every file action is written to `audit.csv`
   (`Timestamp,Phase,TargetId,Path,SizeBytes,Risk,Action,Result,Reason`).
 
