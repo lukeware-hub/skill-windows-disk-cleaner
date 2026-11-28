@@ -849,7 +849,7 @@ function Invoke-NativeTool {
     }
     $p.WaitForExit()
     $split = { param($s) @($s -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
-    return [pscustomobject]@{ Code = $p.ExitCode; Out = (& $split $so.Result); Err = (& $split $se.Result); TimedOut = $false }
+    return [pscustomobject]@{ Code = $p.ExitCode; Out = @(& $split $so.Result); Err = @(& $split $se.Result); TimedOut = $false }
 }
 
 function Resolve-NativeCacheTarget {
