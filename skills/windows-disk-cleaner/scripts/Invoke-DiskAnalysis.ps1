@@ -21,6 +21,14 @@
 .PARAMETER AnalyzeComponentStore
     Also run "DISM /AnalyzeComponentStore" (slow, 1-5 min).
 
+.PARAMETER SkipContainers
+    Do not look at Docker Desktop or WSL.
+
+.PARAMETER InspectContainers
+    Allow the analysis to start Docker Desktop and stopped WSL distros so it can measure what
+    is inside them (read-only: lists and measures, deletes nothing). Without it, only engines
+    and distros that are already running are measured; the rest show the virtual disk size only.
+
 .EXAMPLE
     pwsh -File Invoke-DiskAnalysis.ps1
     pwsh -File Invoke-DiskAnalysis.ps1 -CustomPath 'D:\old-builds','C:\Users\me\Downloads\iso'
@@ -30,11 +38,14 @@ param(
     [string[]]$CustomPath = @(),
     [switch]$SkipBuiltIn,
     [switch]$AnalyzeComponentStore,
+    [switch]$SkipContainers,
+    [switch]$InspectContainers,
     [string]$OutDir
 )
 
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'DiskCleaner.Common.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'DiskCleaner.Containers.psm1') -Force
 . (Join-Path $PSScriptRoot 'DiskCleaner.Targets.ps1')
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
@@ -168,6 +179,148 @@ if (-not $SkipBuiltIn) {
             if ($skipItem) { continue }
             Add-PlanItem $base
         }
+    }
+}
+
+# Docker Desktop + WSL ----------------------------------------------------------
+# Inside-the-VM items free space inside a virtual disk; Windows only gets it back when the
+# matching 'VhdCompact' item runs. Their sizes add up without double counting:
+#   prune items = reclaimable now, VhdCompact = space already free inside the disk.
+function New-ContainerItem {
+    param([hashtable]$Data)
+    $base = @{
+        Key = ''; Category = ''; Path = ''; Include = @(); MinAgeHours = 0; NoRecurse = $false
+        Risk = 'Attention'; Method = 'ReportOnly'; Note = ''; AllowPersonal = $false
+        SizeBytes = [int64]0; Files = 0; Skipped = 0; SkipSummary = ''; Source = 'Containers'
+        Action = ''; Distro = ''; ClusterTool = ''; ClusterName = ''; Vhdx = ''; VhdxBytes = [int64]0
+    }
+    foreach ($k in $Data.Keys) { $base[$k] = $Data[$k] }
+    Add-PlanItem $base
+}
+
+if (-not $SkipBuiltIn -and -not $SkipContainers) {
+    $cs = Get-ContainerSettings
+    $ctx = "docker://$($cs.DockerContext)"
+    $dockerVhd = Get-DockerDataVhdx
+    $dockerUsed = $null
+    $ctxCheck = Test-DockerContext
+    if (-not $ctxCheck.Ok) {
+        if ($dockerVhd) {
+            New-ContainerItem @{ Key = 'DOCKER-INFO'; Category = 'Docker'; Path = $ctx; Risk = 'Critical'
+                Note = "Docker items skipped: $($ctxCheck.Reason)." }
+        }
+    } else {
+        $engine = Test-DockerEngine
+        if (-not $engine -and $InspectContainers) {
+            Write-Host '  Starting Docker Desktop to measure (read-only)...'
+            $engine = Start-DockerDesktop
+        }
+        if (-not $engine) {
+            New-ContainerItem @{ Key = 'DOCKER-INFO'; Category = 'Docker'; Path = $ctx; Risk = 'Attention'
+                Note = 'Docker Desktop is stopped, so images, containers and build cache were not measured. Re-run the analysis with -InspectContainers (starts Docker Desktop, deletes nothing).' }
+        } else {
+            Write-Host '  Measuring Docker (docker system df can take minutes on big disks)...'
+            $containers = @(Get-DockerContainers)
+            $du = Get-DockerDiskUsage
+            $dockerUsed = $du.ImagesSize + $du.ContainersSize + $du.VolumesSize + $du.BuildCacheSize
+
+            $running = @($containers | Where-Object Running)
+            if ($running) {
+                $names = ($running | Select-Object -First 15 | ForEach-Object Name) -join ', '
+                New-ContainerItem @{ Key = 'DOCKER-RUNNING'; Category = 'Docker in use'; Path = $ctx; Risk = 'Attention'
+                    SizeBytes = [int64](($running | Measure-Object SizeRw -Sum).Sum)
+                    Note = "$($running.Count) container(s) running: $names. Never touched by the cleanup (their images are kept). Compacting the Docker disk needs Docker Desktop stopped, which stops them too - asked separately." }
+            }
+
+            # Clusters: running = in use; stopped < N days = protected; stopped >= N days = offer delete.
+            foreach ($cl in @(Get-ClusterSummary -Containers $containers)) {
+                $label = "$($cl.Tool) cluster '$($cl.Name)' ($($cl.Nodes) node(s): $($cl.NodeNames))"
+                $cli = switch ($cl.Tool) { 'k3d' { 'k3d' } 'kind' { 'kind' } 'minikube' { 'minikube' } default { $null } }
+                $hasCli = $cli -and (Get-Command $cli -ErrorAction SilentlyContinue)
+                $d = @{ Key = 'DOCKER-CLUSTER'; Category = 'Local Kubernetes'; Path = "$ctx/cluster/$($cl.Tool)/$($cl.Name)"
+                        SizeBytes = $cl.SizeBytes; ClusterTool = $cl.Tool; ClusterName = $cl.Name }
+                if ($cl.RunningNodes -gt 0) {
+                    $d.Note = "$label is RUNNING - in use, protected."
+                } elseif ($cl.Tool -eq 'docker-desktop') {
+                    $d.Note = "$label is stopped. Managed by Docker Desktop: turn it off or reset it in Docker Desktop > Settings > Kubernetes."
+                } elseif ($null -eq $cl.IdleDays -or $cl.IdleDays -lt $cs.ClusterMinIdleDays) {
+                    $d.Note = "$label is stopped ($(if ($null -ne $cl.IdleDays) { "$($cl.IdleDays) days" } else { 'unknown time' })) - protected until $($cs.ClusterMinIdleDays) days idle. Its containers and images are never pruned."
+                } elseif (-not $hasCli) {
+                    $d.Note = "$label stopped for $($cl.IdleDays) days, but the '$cli' CLI is not installed - delete it with its own tool."
+                } else {
+                    $d.Method = 'ClusterDelete'
+                    $d.Note = "$label stopped for $($cl.IdleDays) days. Deleted with '$cli' (cluster nodes, its images inside the nodes and its kubeconfig entry). Recreating it means setting the cluster up again. Needs individual approval by name."
+                }
+                New-ContainerItem $d
+            }
+
+            $stopped = @($containers | Where-Object { -not $_.Running -and -not $_.ClusterTool })
+            if ($stopped) {
+                $names = ($stopped | Select-Object -First 10 | ForEach-Object Name) -join ', '
+                New-ContainerItem @{ Key = 'DOCKER-CONTAINERS'; Category = 'Docker'; Path = "$ctx/containers/stopped"
+                    Method = 'DockerPrune'; Action = 'StoppedContainers'; Files = $stopped.Count
+                    SizeBytes = [int64](($stopped | Measure-Object SizeRw -Sum).Sum)
+                    Note = "$($stopped.Count) stopped container(s) outside any cluster: $names. Removed one by one with 'docker rm' (re-listed at cleanup time). Volumes are kept; compose recreates its containers on the next 'up'." }
+            }
+            if ($du.ImagesReclaimable -gt 0) {
+                New-ContainerItem @{ Key = 'DOCKER-IMAGES'; Category = 'Docker'; Path = "$ctx/images/unused"
+                    Method = 'DockerPrune'; Action = 'UnusedImages'; SizeBytes = $du.ImagesReclaimable
+                    Note = "Every image no container uses (docker image prune -a). Images of running, stopped and cluster containers are kept. The next build or pull downloads them again." }
+            }
+            if ($du.BuildCacheReclaimable -gt 0) {
+                New-ContainerItem @{ Key = 'DOCKER-BUILDCACHE'; Category = 'Docker'; Path = "$ctx/build-cache"
+                    Method = 'DockerPrune'; Action = 'BuildCache'; SizeBytes = $du.BuildCacheReclaimable
+                    Note = 'BuildKit cache (docker builder prune -a). The next build starts cold and is slower.' }
+            }
+            foreach ($v in @($du.Volumes | Where-Object { $_.SizeBytes -ge 100MB } | Sort-Object SizeBytes -Descending)) {
+                $use = if ($v.Links -gt 0) { "used by $($v.Links) container(s)" } else { 'not used by any container' }
+                New-ContainerItem @{ Key = 'DOCKER-VOLUME'; Category = 'Docker volumes'; Path = "$ctx/volume/$($v.Name)"
+                    SizeBytes = $v.SizeBytes
+                    Note = "Volume $use. Volumes hold data (databases, caches, docker-in-docker images) and are never deleted by this skill. Remove with 'docker volume rm' yourself if you are sure." }
+            }
+        }
+    }
+
+    # WSL distros (the docker-desktop* distros are only trimmed and compacted, never cleaned inside).
+    $distros = @(Get-WslDistros | Where-Object { $_.Version -eq 2 })
+    foreach ($ds in $distros | Where-Object { -not $_.IsDocker }) {
+        $m = $null
+        if ($ds.Running -or $InspectContainers) {
+            Write-Host "  Measuring WSL distro $($ds.Name)..."
+            $m = Measure-WslDistro -Distro $ds.Name
+        }
+        if ($m) {
+            $junk = $m.Apt + $m.Journal + $m.Tmp
+            if ($junk -gt 0) {
+                New-ContainerItem @{ Key = 'WSL-SYSCLEAN'; Category = 'WSL'; Path = "wsl://$($ds.Name)/system-junk"
+                    Method = 'WslClean'; Distro = $ds.Name; SizeBytes = $junk; Risk = 'Safe'
+                    Note = "apt cache $(Format-Bytes $m.Apt), journal older than 7 days $(Format-Bytes $m.Journal), /tmp and /var/tmp files older than 24 h $(Format-Bytes $m.Tmp). Nothing in user home folders is touched." }
+            }
+            $free = [math]::Max([int64]0, $ds.VhdxBytes - $m.Used)
+            $vNote = "Virtual disk $(Format-Bytes $ds.VhdxBytes), used inside $(Format-Bytes $m.Used)."
+        } else {
+            $free = [int64]0
+            $vNote = "Virtual disk $(Format-Bytes $ds.VhdxBytes). Distro stopped, contents not measured (re-run with -InspectContainers); gain unknown."
+        }
+        if ($ds.VhdxBytes -ge 1GB) {
+            New-ContainerItem @{ Key = 'WSL-COMPACT'; Category = 'Virtual disk compaction'; Path = $ds.Vhdx
+                Method = 'VhdCompact'; Distro = $ds.Name; Vhdx = $ds.Vhdx; VhdxBytes = $ds.VhdxBytes; SizeBytes = $free
+                Note = "$vNote Returns free space inside the disk to Windows: trims the distro, runs 'wsl --shutdown' (stops every WSL distro and Docker Desktop) and compacts the file. Size shown = space free inside now; add the cleanup items above for the total." }
+        }
+    }
+
+    if ($dockerVhd -and $dockerVhd.Length -ge 1GB) {
+        $dv = [int64]$dockerVhd.Length
+        if ($null -ne $dockerUsed) {
+            $free = [math]::Max([int64]0, $dv - $dockerUsed)
+            $vNote = "Docker data disk $(Format-Bytes $dv), Docker reports $(Format-Bytes $dockerUsed) in use."
+        } else {
+            $free = [int64]0
+            $vNote = "Docker data disk $(Format-Bytes $dv). Docker stopped, contents not measured; gain unknown."
+        }
+        New-ContainerItem @{ Key = 'DOCKER-COMPACT'; Category = 'Virtual disk compaction'; Path = $dockerVhd.FullName
+            Method = 'VhdCompact'; Distro = 'docker-desktop'; Vhdx = $dockerVhd.FullName; VhdxBytes = $dv; SizeBytes = $free
+            Note = "$vNote Docker cleanup frees space only inside this file; this item gives it back to Windows: trims, stops Docker Desktop through its own CLI, runs 'wsl --shutdown' and compacts. If containers are running, the cleanup pauses and asks before stopping them." }
     }
 }
 

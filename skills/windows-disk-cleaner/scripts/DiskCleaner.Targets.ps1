@@ -10,6 +10,9 @@
 #   Risk        Safe | Attention   (Critical items are never in the catalog)
 #   Method      Files | RecycleBin | DeliveryOptimization | ComponentStore | ReportOnly
 #   Note        why it is safe / what to watch
+#
+# Docker Desktop and WSL items are not listed here: they are discovered at analysis time by
+# DiskCleaner.Containers.psm1 (methods DockerPrune, ClusterDelete, WslClean, VhdCompact).
 
 $SysRoot = $env:SystemRoot
 $SysDrv  = $env:SystemDrive

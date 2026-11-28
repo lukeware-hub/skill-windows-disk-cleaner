@@ -1,5 +1,5 @@
 {
   "name": "windows-disk-cleaner",
-  "version": "0.1.0",
-  "description": "Skill that safely analyzes and frees disk space on Windows 11: survey, risk report, estimate, explicit approval, audited deletion."
+  "version": "0.2.0",
+  "description": "Skill that safely analyzes and frees disk space on Windows 11: Windows junk plus Docker Desktop and WSL; survey, risk report, estimate, explicit approval, audited deletion."
 }
