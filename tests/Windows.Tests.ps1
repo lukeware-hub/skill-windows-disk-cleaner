@@ -1,0 +1,127 @@
+BeforeAll {
+    . (Join-Path $PSScriptRoot 'TestHelpers.ps1')
+    Import-Module $CommonModule -Force
+    . $TargetsFile
+    $script:profileRoot = (Get-UserProfiles | Select-Object -First 1).FullName
+    $script:winItems = @($DiskCleanerTargets | Where-Object { $_.Key -like 'WIN-*' })
+
+    # Catalog path with {U} and '*' filled in so Get-PathProtection can judge it.
+    function Get-ConcretePath($Target) {
+        return $Target.Path.Replace('{U}', $script:profileRoot).Replace('*', 'Contoso.App_1.0_x64__abc123')
+    }
+}
+
+Describe 'WIN-* catalog items' {
+    It 'defines <Key>' -ForEach @(
+        @{ Key = 'WIN-SVCTEMP'; Count = 3 }, @{ Key = 'WIN-LOGS'; Count = 9 }, @{ Key = 'WIN-PANTHER'; Count = 1 }
+        @{ Key = 'WIN-SETUPAPI'; Count = 1 }, @{ Key = 'WIN-DEBUG'; Count = 1 }, @{ Key = 'WIN-RDPCACHE'; Count = 1 }
+        @{ Key = 'WIN-ELEVDIAG'; Count = 1 }, @{ Key = 'WIN-BURN'; Count = 1 }, @{ Key = 'WIN-STORETEMP'; Count = 3 }
+    ) {
+        @($DiskCleanerTargets | Where-Object Key -eq $Key).Count | Should -Be $Count
+    }
+    It 'has only the expected WIN-* keys' {
+        @($winItems | ForEach-Object Key | Sort-Object -Unique).Count | Should -Be 9
+    }
+    It 'never asks for individual approval' {
+        @($winItems | Where-Object { $_.ContainsKey('IndividualApproval') -and $_.IndividualApproval }).Count | Should -Be 0
+    }
+    It 'is Safe except WIN-STORETEMP, which is Attention' {
+        foreach ($t in $winItems) {
+            $t.Risk | Should -Be $(if ($t.Key -eq 'WIN-STORETEMP') { 'Attention' } else { 'Safe' })
+        }
+    }
+    It 'uses the Files method and carries a note' {
+        foreach ($t in $winItems) { $t.ContainsKey('Method') | Should -BeFalse; $t.Note | Should -Not -BeNullOrEmpty }
+    }
+    It 'never points at a no-impact exclusion (<Bad>)' -ForEach @(
+        @{ Bad = 'Prefetch' }, @{ Bad = 'winevt' }, @{ Bad = 'LogFiles\WMI' }, @{ Bad = 'Diagnosis' }
+        @{ Bad = 'LocalCache' }, @{ Bad = 'IconCache' }
+    ) {
+        @($winItems | Where-Object { $_.Path -like "*$Bad*" }).Count | Should -Be 0
+    }
+    It 'keeps the catalog in step with the allowlist for every System item' {
+        foreach ($t in @($winItems | Where-Object Scope -eq 'System')) {
+            $prot = Get-PathProtection (Get-ConcretePath $t)
+            $prot.Level | Should -Not -Be 'Critical' -Because $t.Path
+            $prot.Restriction | Should -Not -BeNullOrEmpty -Because $t.Path
+            $inc = if ($t.ContainsKey('Include')) { @($t.Include) } else { @('*') }
+            if (@($prot.Restriction.Include) -notcontains '*') {
+                foreach ($i in $inc) { @($prot.Restriction.Include) | Should -Contain $i -Because $t.Path }
+            }
+            $age = if ($t.ContainsKey('MinAgeHours')) { $t.MinAgeHours } else { 0 }
+            $age | Should -BeGreaterOrEqual $prot.Restriction.MinAgeHours -Because $t.Path
+        }
+    }
+    It 'keeps the catalog in step with the allowlist for every User item' {
+        foreach ($t in @($winItems | Where-Object Scope -eq 'User')) {
+            $prot = Get-PathProtection (Get-ConcretePath $t)
+            $prot.Level | Should -Not -Be 'Critical' -Because $t.Path
+            $prot.Level | Should -Not -Be 'Personal' -Because $t.Path
+        }
+    }
+    It 'blocks a denylisted Store package (<Pkg>)' -ForEach @(
+        @{ Pkg = 'Microsoft.WindowsStore_8wekyb3d8bbwe' }, @{ Pkg = 'MicrosoftWindows.Client.CBS_cw5n1h2txyewy' }
+        @{ Pkg = 'Microsoft.AAD.BrokerPlugin_cw5n1h2txyewy' }
+    ) {
+        foreach ($t in @($DiskCleanerTargets | Where-Object Key -eq 'WIN-STORETEMP')) {
+            $p = $t.Path.Replace('{U}', $profileRoot).Replace('*', $Pkg)
+            (Get-PathProtection $p).Level | Should -Be 'Critical'
+        }
+    }
+    It 'allows an ordinary Store package' {
+        foreach ($t in @($DiskCleanerTargets | Where-Object Key -eq 'WIN-STORETEMP')) {
+            $p = $t.Path.Replace('{U}', $profileRoot).Replace('*', 'MSTeams_8wekyb3d8bbwe')
+            (Get-PathProtection $p).Level | Should -Be 'None'
+        }
+    }
+    It 'documents the no-impact rule in the catalog header' {
+        (Get-Content -LiteralPath $TargetsFile -TotalCount 60) -join "`n" | Should -Match 'No-impact rule'
+    }
+}
+
+Describe 'Built-in Files branch applies the allowlist restriction' {
+    # Runs a copy of the scripts folder whose catalog holds one test item, so the product script is
+    # untouched. Import-Module is mocked so the copy keeps using the module loaded here, whose allowlist
+    # is mocked to one restricted entry for the fake folder.
+    BeforeAll {
+        $base = New-TestRoot
+        $fake = Join-Path $base 'Windows\Logs\Fake'
+        foreach ($n in 'old.log', 'old.txt', 'keep.log') { New-TestFile -Path (Join-Path $fake $n) -Size 100 -AgeHours (24 * 40) | Out-Null }
+        New-TestFile -Path (Join-Path $fake 'new.log') -Size 100 -AgeHours 1 | Out-Null
+        New-TestFile -Path (Join-Path $fake 'sub\old.log') -Size 100 -AgeHours (24 * 40) | Out-Null
+
+        $copy = Join-Path $base 'scripts'
+        Copy-Item -LiteralPath $ScriptsDir -Destination $copy -Recurse
+        $catalog = "`$DiskCleanerTargets = @( @{ Key='WIN-FAKE'; Scope='System'; Category='Test'; Path='$fake'; MinAgeHours=0; Risk='Safe'; Note='Fake.' } )"
+        Set-Content -LiteralPath (Join-Path $copy 'DiskCleaner.Targets.ps1') -Value $catalog -Encoding UTF8
+        $run = Join-Path $base 'run'
+        New-Item -ItemType Directory -Path $run | Out-Null
+
+        Import-Module (Join-Path $ScriptsDir 'DiskCleaner.Containers.psm1') -Force
+        Mock -ModuleName DiskCleaner.Common Get-DeletionAllowlist {
+            @(New-AllowEntry -Path $fake -Include @('*.log') -Exclude @('keep.log') -MinAgeHours 720 -NoRecurse $true)
+        }.GetNewClosure()
+        Mock Import-Module { }
+        Reset-ProtectionCache
+
+        $null = & (Join-Path $copy 'Invoke-DiskAnalysis.ps1') -SkipContainers -SkipBigFolders -OutDir $run *>&1
+        $item = @((Get-Content -LiteralPath (Join-Path $run 'plan.json') -Raw | ConvertFrom-Json).Items |
+            Where-Object Key -eq 'WIN-FAKE')[0]
+    }
+    AfterAll {
+        Reset-ProtectionCache
+        Remove-TestRoot $base
+    }
+
+    It 'plans the item as a Files item' { $item.Method | Should -Be 'Files' }
+    It 'stores the restriction as RequireInclude, Exclude, age and depth' {
+        @($item.RequireInclude) | Should -Be @('*.log')
+        $item.Exclude | Should -Contain 'keep.log'
+        $item.MinAgeHours | Should -Be 720
+        $item.NoRecurse | Should -BeTrue
+    }
+    It 'measures only what the restriction allows' {
+        $item.Files | Should -Be 1
+        $item.SizeBytes | Should -Be 100
+    }
+}

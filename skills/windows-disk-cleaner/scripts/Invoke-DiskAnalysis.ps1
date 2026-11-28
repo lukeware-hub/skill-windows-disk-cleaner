@@ -120,7 +120,16 @@ if (-not $SkipBuiltIn) {
             foreach ($p in $profiles) {
                 $raw = $t.Path.Replace('{U}', $p.FullName)
                 if ($raw.Contains('*')) {
-                    $paths += @(Resolve-Path -Path $raw -ErrorAction SilentlyContinue | ForEach-Object ProviderPath)
+                    $found = @(Resolve-Path -Path $raw -ErrorAction SilentlyContinue | ForEach-Object ProviderPath)
+                    if ($raw -like '*\AppData\Local\Packages\*') {
+                        # System Store packages are never offered (the per-file gate refuses them as well).
+                        $deny = @(Get-StorePackageDenyList)
+                        $found = @($found | Where-Object {
+                            $pkg = $_.Substring($p.FullName.Length).TrimStart('\').Split('\')[3]
+                            -not @($deny | Where-Object { $pkg -like $_ })
+                        })
+                    }
+                    $paths += $found
                 } elseif (Test-Path -LiteralPath $raw) { $paths += $raw }
             }
         } elseif ($method -eq 'DeliveryOptimization') {
@@ -187,7 +196,15 @@ if (-not $SkipBuiltIn) {
                     $m = Measure-Target -Path $path -Include $include -RequireInclude $require -Exclude $exclude -MinAgeHours $minAge -NoRecurse $noRec `
                         -ExcludeDirs @($OutDir) -SkipHiddenSystem:$rootOnly -Insight:$insight -ListFiles $(if ($rootOnly) { 30 } else { 0 })
                     $base.SizeBytes = $m.Bytes; $base.Files = $m.Files; $base.Skipped = $m.Skipped; $base.SkipSummary = $m.SkipSummary
-                    if ($m.Files -eq 0) { $skipItem = $true; break }
+                    if ($m.Files -eq 0) {
+                        if (-not $isAdmin -and $t.Scope -eq 'System' -and $t.Key -like 'WIN-*' -and $m.SkipSummary -match 'Not readable') {
+                            # Unreadable without elevation: report it instead of dropping it silently.
+                            $base.Method = 'ReportOnly'; $base.Risk = 'Attention'
+                            $base.Note = "$($t.Note) Skipped: needs an elevated shell."
+                            break
+                        }
+                        $skipItem = $true; break
+                    }
                     $base.AllowPersonal = $allowPers; $base.RootFilesOnly = $rootOnly; $base.Exclude = $exclude
                     $base.RequireInclude = [string[]]@($require)
                     $base.ExcludeDirs = @($OutDir)

@@ -25,6 +25,14 @@
 #               cache folder (read-only), arguments that clean it, and the sub-folder the clean command
 #               really empties (default: the whole folder)
 #
+# Admission test for every WIN-* / CM-* item (no-impact rule): the skill must never delete anything
+# that impacts Windows or any application. "Impact" means any change a person or program could notice
+# after the cleanup: slower boot or app start, a sign-in asked again, lost offline data, lost ability
+# to roll back, reset, repair, uninstall or diagnose, or a component an app loads. Junk is only what
+# Windows and apps no longer read: rotated/old logs, temp files of finished processes, caches that are
+# not used for state. An item that cannot pass this test is not added. Existing items (SYS-*, USR-*,
+# DEV-*, SELF-*) keep their own warnings and confirmation flow.
+#
 # Docker Desktop and WSL items are not listed here: they are discovered at analysis time by
 # DiskCleaner.Containers.psm1 (methods DockerPrune, ClusterDelete, WslClean, VhdCompact).
 
@@ -142,6 +150,37 @@ $DiskCleanerTargets = @(
        IndividualApproval=$true; MinAgeHours=168; Risk='Attention'
        Include=@('*.txt', '*.log', '*.out', '*.err', '*.tsv', '*.sha', '*.tar', '.claude.json.bak*', '.claude.json.backup-*')
        Note='Loose scratch files directly in the profile folder (logs, outputs, dumps, old .claude.json backups), older than 7 days, usually left by agents and scripts. Config files, shell histories and documents are never matched. Approve individually after reading the file list.' }
+
+    # ------------------------------------------------- windows junk (no-impact rule)
+    # Each folder has a matching narrow entry in Get-DeletionAllowlist (DiskCleaner.Common.psm1); the
+    # per-file gate enforces it at cleanup time. Keys with several folders repeat once per folder.
+    foreach ($svc in 'ServiceProfiles\LocalService', 'ServiceProfiles\NetworkService', 'System32\config\systemprofile') {
+        @{ Key='WIN-SVCTEMP'; Scope='System'; Category='Windows temp'; Path="$SysRoot\$svc\AppData\Local\Temp"; MinAgeHours=24; Risk='Safe'
+           Note='Temp folders of Windows services.' }
+    }
+    foreach ($sub in 'WindowsUpdate', 'MoSetup', 'NetSetup', 'SIH', 'waasmedic', 'DPX', 'WinREAgent', 'PITR', 'SetupDiag') {
+        @{ Key='WIN-LOGS'; Scope='System'; Category='Old logs'; Path="$SysRoot\Logs\$sub"; Include=@('*.log','*.etl','*.txt','*.cab'); MinAgeHours=720; Risk='Safe'
+           Note='Old Windows setup/update logs Windows no longer reads.' }
+    }
+    @{ Key='WIN-PANTHER'; Scope='System'; Category='Old logs'; Path="$SysRoot\Panther"; Include=@('*.log','*.etl','*.txt'); Exclude=@('*.xml'); MinAgeHours=720; Risk='Safe'
+       Note='Setup logs of past upgrades. Unattend files (*.xml) are never matched.' }
+    @{ Key='WIN-SETUPAPI'; Scope='System'; Category='Old logs'; Path="$SysRoot\INF"; Include=@('setupapi.*.log')
+       Exclude=@('setupapi.dev.log','setupapi.app.log','setupapi.setup.log','setupapi.offline.log'); NoRecurse=$true; MinAgeHours=720; Risk='Safe'
+       Note='Rotated driver-install logs. The live setupapi logs are never matched.' }
+    @{ Key='WIN-DEBUG'; Scope='System'; Category='Old logs'; Path="$SysRoot\Debug"; Include=@('*.log','*.bak'); NoRecurse=$true; MinAgeHours=720; Risk='Safe'
+       Note='Old debug logs.' }
+    @{ Key='WIN-RDPCACHE'; Scope='User'; Category='Windows caches'; Path='{U}\AppData\Local\Microsoft\Terminal Server Client\Cache'; MinAgeHours=24; Risk='Safe'
+       Note='Remote Desktop image cache; files of an open session are locked and skipped.' }
+    @{ Key='WIN-ELEVDIAG'; Scope='User'; Category='Windows temp'; Path='{U}\AppData\Local\ElevatedDiagnostics'; MinAgeHours=24; Risk='Safe'
+       Note='Leftovers of finished Windows troubleshooters.' }
+    @{ Key='WIN-BURN'; Scope='User'; Category='Windows temp'; Path='{U}\AppData\Local\Microsoft\Windows\Burn\Burn'; MinAgeHours=24; Risk='Safe'
+       Note='Files staged for a disc burn that never happened.' }
+    # Store apps: web cache and temp only, never LocalCache/LocalState/Settings. System packages are
+    # denied by Get-StorePackageDenyList (allowlist) and skipped by the analysis.
+    foreach ($sub in 'AC\INetCache', 'AC\Temp', 'TempState') {
+        @{ Key='WIN-STORETEMP'; Scope='User'; Category='Store apps'; Path="{U}\AppData\Local\Packages\*\$sub"; MinAgeHours=24; Risk='Attention'
+           Note='Store app web cache and temp (Windows may delete TempState itself). The app re-downloads web content; nothing it needs to run or sign in lives here. Close the app for full effect.' }
+    }
 
     # This skill's own run folders. The current run is never touched.
     @{ Key='SELF-RUNS'; Scope='Current'; Category='Disk cleaner logs'; Path="$env:LOCALAPPDATA\WindowsDiskCleaner\runs"; MinAgeHours=168; Risk='Safe'
