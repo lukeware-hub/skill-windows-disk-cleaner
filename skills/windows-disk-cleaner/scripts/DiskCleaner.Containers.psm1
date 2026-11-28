@@ -307,6 +307,54 @@ function Get-DockerDataVhdx {
     return $null
 }
 
+function Get-DockerDiskInfo {
+    <#
+    Read-only facts about the Docker data disk for the DOCKER-DISKCAP report item: VHD type and
+    maximum size (Get-VHD when the Hyper-V module is usable, otherwise unknown), file size, the
+    DiskSizeMiB value and the WSL2-engine flag from settings-store.json. Nothing is ever written:
+    this skill never edits settings-store.json or .wslconfig.
+    #>
+    param([Parameter(Mandatory)][string]$Vhdx)
+    $info = [ordered]@{ Path = $Vhdx; FileBytes = [int64]0; VhdType = 'unknown'; MaxBytes = $null; Source = 'file size'
+                        DiskSizeMiB = $null; WslEngine = $null }
+    try { $info.FileBytes = [int64](Get-Item -LiteralPath $Vhdx -Force).Length } catch { }
+    if (Get-Command Get-VHD -ErrorAction SilentlyContinue) {
+        try {
+            $v = Get-VHD -Path $Vhdx -ErrorAction Stop
+            $info.VhdType = [string]$v.VhdType; $info.MaxBytes = [int64]$v.Size; $info.Source = 'Get-VHD'
+            if ($v.FileSize) { $info.FileBytes = [int64]$v.FileSize }
+        } catch { }
+    }
+    $store = Join-Path $env:APPDATA 'Docker\settings-store.json'
+    if (Test-Path -LiteralPath $store) {
+        try {
+            $s = Get-Content -LiteralPath $store -Raw | ConvertFrom-Json
+            foreach ($n in 'DiskSizeMiB', 'diskSizeMiB') { if ($null -ne $s.$n) { $info.DiskSizeMiB = $s.$n; break } }
+            foreach ($n in 'WslEngineEnabled', 'wslEngineEnabled') { if ($null -ne $s.$n) { $info.WslEngine = [bool]$s.$n; break } }
+        } catch { }
+    }
+    if ($null -eq $info.WslEngine) {
+        # docker_data.vhdx under ...\wsl\ is the WSL2 backend's disk.
+        $info.WslEngine = $Vhdx -match '\\wsl\\'
+    }
+    return [pscustomobject]$info
+}
+
+function Format-DockerDiskCapNote {
+    # Note for the DOCKER-DISKCAP report item. Never suggests editing settings files by hand.
+    param([Parameter(Mandatory)]$Info)
+    $max = if ($Info.MaxBytes) { Format-Bytes $Info.MaxBytes } else { 'unknown (Get-VHD needs the Hyper-V module and an elevated shell)' }
+    $cfg = if ($null -ne $Info.DiskSizeMiB) { "$($Info.DiskSizeMiB) MiB" } else { 'not set' }
+    $head = "Docker data disk: type $($Info.VhdType), max size $max, file size now $(Format-Bytes $Info.FileBytes) (source: $($Info.Source)). settings-store.json DiskSizeMiB: $cfg."
+    if ($Info.WslEngine) {
+        $body = 'WSL2 backend: neither Docker settings (DiskSizeMiB applies to the Hyper-V backend only) nor .wslconfig [wsl2] defaultVhdSize caps docker_data.vhdx (verified on Docker Desktop 4.100.1 + WSL 2.7.10: a recreated disk stayed Dynamic with a 1024 GB max). The file is dynamic and only grows with use; keep it small with regular Docker prune items plus the DOCKER-COMPACT item. The Hyper-V backend honours DiskSizeMiB but loses WSL2 GPU support.'
+    } else {
+        $body = 'Hyper-V backend: DiskSizeMiB sets the disk limit; change it in Docker Desktop > Settings > Resources.'
+    }
+    $tail = 'This skill never edits settings-store.json or .wslconfig. A full reset (Docker Desktop > Troubleshoot > Clean / Purge data) destroys every image, container and VOLUME - only the user decides that, in the app.'
+    return "$head $body $tail"
+}
+
 function Test-FileUnlocked {
     param([string]$Path, [int]$TimeoutSec = 60)
     $deadline = (Get-Date).AddSeconds($TimeoutSec)

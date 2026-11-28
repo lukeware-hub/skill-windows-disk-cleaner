@@ -29,6 +29,11 @@
     is inside them (read-only: lists and measures, deletes nothing). Without it, only engines
     and distros that are already running are measured; the rest show the virtual disk size only.
 
+.PARAMETER SkipBigFolders
+    Do not list big folders that no item covers (the "Big folders not covered" report section).
+    That walk measures every uncovered sub-folder of each profile, AppData\Local and AppData\Roaming
+    and can take minutes.
+
 .EXAMPLE
     pwsh -File Invoke-DiskAnalysis.ps1
     pwsh -File Invoke-DiskAnalysis.ps1 -CustomPath 'D:\old-builds','C:\Users\me\Downloads\iso'
@@ -40,6 +45,7 @@ param(
     [switch]$AnalyzeComponentStore,
     [switch]$SkipContainers,
     [switch]$InspectContainers,
+    [switch]$SkipBigFolders,
     [string]$OutDir
 )
 
@@ -51,31 +57,26 @@ Import-Module (Join-Path $PSScriptRoot 'DiskCleaner.Containers.psm1') -Force
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 if (-not $OutDir) { $OutDir = Join-Path (Get-DataRoot) "runs\$stamp" }
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+$OutDir = ConvertTo-NormalPath (Resolve-Path -LiteralPath $OutDir).ProviderPath
 $audit = New-AuditLog -Path (Join-Path $OutDir 'audit.csv')
 
 $isAdmin = Test-IsAdmin
 $items = [System.Collections.Generic.List[object]]::new()
+$bigFolders = @()
 $nextId = 1
 
 function Add-PlanItem {
     param([hashtable]$Data)
+    # Fields every item carries (cleanup and report rely on them).
+    $defaults = @{ GitRisk = 'None'; GitKind = ''; GitParent = ''; IndividualApproval = $false; RootFilesOnly = $false
+                   Exclude = @(); ExcludeDirs = @(); FileList = @() }
+    foreach ($k in $defaults.Keys) { if (-not $Data.ContainsKey($k)) { $Data[$k] = $defaults[$k] } }
     $Data.Id = $script:nextId
     $script:nextId++
     $obj = [pscustomobject]$Data
     $script:items.Add($obj)
     Write-AuditLog -Writer $audit -Phase 'Analyze' -TargetId $obj.Id -Path $obj.Path -SizeBytes $obj.SizeBytes `
         -Risk $obj.Risk -Action 'Classify' -Result $obj.Method -Reason $obj.Note
-}
-
-function Measure-Target {
-    param([string]$Path, [string[]]$Include, [double]$MinAgeHours, [bool]$NoRecurse)
-    $skipped = [System.Collections.Generic.List[object]]::new()
-    $bytes = [int64]0; $count = 0
-    foreach ($f in Get-TargetFiles -Path $Path -Include $Include -MinAgeHours $MinAgeHours -NoRecurse:$NoRecurse -Skipped $skipped) {
-        $bytes += $f.Size; $count++
-    }
-    $reasons = $skipped | Group-Object Reason | ForEach-Object { "$($_.Count)x $($_.Name)" }
-    return [pscustomobject]@{ Bytes = $bytes; Files = $count; Skipped = $skipped.Count; SkipSummary = ($reasons -join '; ') }
 }
 
 # ------------------------------------------------------------ step 1: diagnosis
@@ -90,6 +91,20 @@ if (-not $isAdmin) { Write-Warning 'Not elevated: other users and system folders
 Write-Host "[2/3] Analysis" -ForegroundColor Cyan
 $profiles = @(Get-UserProfiles)
 
+# Native dev-cache tools first: a Files target inside a folder that a native clean command
+# covers (e.g. npm-cache\_cacache) is left out so the same bytes are not counted twice.
+$nativeFound = @{}
+$nativeCovered = @()
+if (-not $SkipBuiltIn) {
+    foreach ($t in @($DiskCleanerTargets | Where-Object { $_.Method -eq 'NativeCommand' })) {
+        $n = Resolve-NativeCacheTarget -Target $t
+        if ($n) {
+            $nativeFound[$t.Key] = $n
+            if (-not $n.Blocked) { $nativeCovered += $n.MeasurePath }
+        }
+    }
+}
+
 if (-not $SkipBuiltIn) {
     foreach ($t in $DiskCleanerTargets) {
         $method = if ($t.ContainsKey('Method')) { $t.Method } else { 'Files' }
@@ -99,7 +114,9 @@ if (-not $SkipBuiltIn) {
 
         # Expand per user and per '*' profile segment.
         $paths = @()
-        if ($t.Scope -eq 'User') {
+        if ($method -eq 'NativeCommand') {
+            if ($nativeFound.ContainsKey($t.Key)) { $paths += $nativeFound[$t.Key].Path }
+        } elseif ($t.Scope -eq 'User') {
             foreach ($p in $profiles) {
                 $raw = $t.Path.Replace('{U}', $p.FullName)
                 if ($raw.Contains('*')) {
@@ -128,14 +145,66 @@ if (-not $SkipBuiltIn) {
             switch ($method) {
                 'Files' {
                     # Catalog entries must still pass the protection gate (defence in depth).
+                    # Personal locations: only AllowPersonal targets strictly inside a user data root
+                    # (never Safe), or RootFilesOnly targets on the exact profile root.
+                    $rootOnly = [bool]($t.ContainsKey('RootFilesOnly') -and $t.RootFilesOnly)
+                    $allowPers = [bool]($t.ContainsKey('AllowPersonal') -and $t.AllowPersonal)
+                    $exclude = if ($t.ContainsKey('Exclude')) { [string[]]$t.Exclude } else { @() }
+                    if ($rootOnly) { $exclude = @($exclude) + @(Get-ProfileRootKeepList) }
+                    $blocked = ''
                     $prot = Get-PathProtection $path
-                    if ($prot.Level -ne 'None' -or (Test-ReparseInChain $path)) {
+                    if ($rootOnly) {
+                        if (-not (Test-ProfileRootFilesTarget -Path $path -NoRecurse $noRec)) {
+                            $blocked = 'Root-files target must be the exact profile root, without recursion'
+                        }
+                    } elseif ($prot.Level -eq 'Critical') {
+                        $blocked = $prot.Reason
+                    } elseif ($prot.Level -eq 'Personal') {
+                        if (-not $allowPers -or $t.Risk -eq 'Safe') { $blocked = $prot.Reason }
+                        elseif (Test-IsPersonalRoot $path) { $blocked = "Is a user data root: $path" }
+                    }
+                    if (-not $blocked -and (Test-ReparseInChain $path)) { $blocked = 'Path is or goes through a symlink/junction' }
+                    if ($blocked) {
                         $base.Risk = 'Critical'; $base.Method = 'ReportOnly'
-                        $base.Note = "Blocked by protection rules: $($prot.Reason)"
-                    } else {
-                        $m = Measure-Target -Path $path -Include $include -MinAgeHours $minAge -NoRecurse $noRec
-                        $base.SizeBytes = $m.Bytes; $base.Files = $m.Files; $base.Skipped = $m.Skipped; $base.SkipSummary = $m.SkipSummary
-                        if ($m.Files -eq 0) { $skipItem = $true; break }
+                        $base.Note = "Blocked by protection rules: $blocked"
+                        break
+                    }
+                    $cov = @($nativeCovered | Where-Object { Test-PathUnder $path $_ })
+                    if ($cov) {
+                        Write-AuditLog -Writer $audit -Phase 'Analyze' -TargetId '-' -Path $path -SizeBytes 0 -Risk $t.Risk `
+                            -Action 'Classify' -Result 'Superseded' -Reason "Covered by the native clean command item for $($cov[0])"
+                        $skipItem = $true; break
+                    }
+                    $insight = [bool]($t.ContainsKey('Insight') -and $t.Insight)
+                    $m = Measure-Target -Path $path -Include $include -Exclude $exclude -MinAgeHours $minAge -NoRecurse $noRec `
+                        -ExcludeDirs @($OutDir) -SkipHiddenSystem:$rootOnly -Insight:$insight -ListFiles $(if ($rootOnly) { 30 } else { 0 })
+                    $base.SizeBytes = $m.Bytes; $base.Files = $m.Files; $base.Skipped = $m.Skipped; $base.SkipSummary = $m.SkipSummary
+                    if ($m.Files -eq 0) { $skipItem = $true; break }
+                    $base.AllowPersonal = $allowPers; $base.RootFilesOnly = $rootOnly; $base.Exclude = $exclude
+                    $base.ExcludeDirs = @($OutDir)
+                    $base.IndividualApproval = [bool]($t.ContainsKey('IndividualApproval') -and $t.IndividualApproval)
+                    if ($insight) {
+                        $extra = Format-TargetInsight -Measure $m -MinAgeHours $minAge
+                        if ($extra) { $base.Note = "$($t.Note) $extra" }
+                    }
+                    if ($rootOnly) {
+                        $base.FileList = @($m.TopFiles | ForEach-Object { "$($_.Name) ($(Format-Bytes $_.Size))" })
+                        $topNames = ($m.TopFiles | Select-Object -First 5 | ForEach-Object { "$($_.Name) $(Format-Bytes $_.Size)" }) -join ', '
+                        $base.Note = "$($t.Note) Largest: $topNames."
+                    }
+                }
+                'NativeCommand' {
+                    $n = $nativeFound[$t.Key]
+                    $base.Tool = $t.Tool; $base.Command = $n.Command; $base.MeasurePath = $n.MeasurePath
+                    if ($n.Blocked) {
+                        $base.Risk = 'Critical'; $base.Method = 'ReportOnly'
+                        $base.Note = "Blocked by protection rules: $($n.Blocked)"
+                        break
+                    }
+                    $base.SizeBytes = $n.SizeBytes; $base.Files = $n.Files
+                    $base.Note = "$($t.Note) Runs: $($n.Command)."
+                    if (-not $n.MeasurePath.Equals($n.Path, [StringComparison]::OrdinalIgnoreCase)) {
+                        $base.Note += " Size shown = $($n.MeasurePath); the whole folder holds $(Format-Bytes (Measure-FolderSize $n.Path).Bytes)."
                     }
                 }
                 'DeliveryOptimization' {
@@ -322,6 +391,15 @@ if (-not $SkipBuiltIn -and -not $SkipContainers) {
             Method = 'VhdCompact'; Distro = 'docker-desktop'; Vhdx = $dockerVhd.FullName; VhdxBytes = $dv; SizeBytes = $free
             Note = "$vNote Docker cleanup frees space only inside this file; this item gives it back to Windows: trims, stops Docker Desktop through its own CLI, runs 'wsl --shutdown' and compacts. If containers are running, the cleanup pauses and asks before stopping them." }
     }
+
+    # How big the Docker data disk may grow. Report only: the skill never edits Docker or WSL settings
+    # and never deletes or resets the data disk.
+    if ($dockerVhd) {
+        $di = Get-DockerDiskInfo -Vhdx $dockerVhd.FullName
+        New-ContainerItem @{ Key = 'DOCKER-DISKCAP'; Category = 'Docker disk limit'; Path = $dockerVhd.FullName
+            Risk = 'Attention'; SizeBytes = $di.FileBytes; VhdType = $di.VhdType; VhdMaxBytes = $di.MaxBytes
+            Note = Format-DockerDiskCapNote -Info $di }
+    }
 }
 
 # Custom paths ----------------------------------------------------------------
@@ -362,8 +440,22 @@ foreach ($raw in $CustomPath) {
         Add-PlanItem $base; continue
     }
 
-    $m = Measure-Target -Path $full -Include @('*') -MinAgeHours 0 -NoRecurse $false
+    # Git: the path itself (repo / worktree / submodule) or, for a folder such as a workspace, its
+    # immediate sub-folders. Files under '<repo>\.git\' that are read-only still count: the cleanup
+    # may clear ReadOnly there (approved custom git repos only).
+    $git = if (Test-Path -LiteralPath $full -PathType Container) { Get-GitSummary -Path $full } else { $null }
+    $roAllowed = if ($git -and $git.Kind -eq 'Repo') { Join-Path $full '.git' } else { '' }
+    if ($git -and $git.Note) { $notes.Add($git.Note) }
+
+    $m = Measure-Target -Path $full -Include @('*') -MinAgeHours 0 -NoRecurse $false -ReadOnlyAllowedUnder $roAllowed -ExcludeDirs @($OutDir)
     $base.SizeBytes = $m.Bytes; $base.Files = $m.Files; $base.Skipped = $m.Skipped; $base.SkipSummary = $m.SkipSummary
+    $base.ExcludeDirs = @($OutDir)
+    $base.IndividualApproval = $true
+    if ($git) {
+        $base.GitKind = if ($git.Kind -in 'Repo', 'Worktree', 'Submodule') { $git.Kind } else { '' }
+        $base.GitParent = $git.ParentRepo
+        $base.GitRisk = $git.Risk
+    }
 
     $files = @(Get-TargetFiles -Path $full)
     $byExt = $files | Group-Object { [IO.Path]::GetExtension($_.Path).ToLowerInvariant() } |
@@ -394,13 +486,29 @@ foreach ($raw in $CustomPath) {
     if ($svcHits -or ($running -and $hasCode)) {
         $base.Risk = 'Critical'; $base.Method = 'ReportOnly'
         $notes.Add('Blocked: active program or service depends on this path. Uninstall the app instead.')
-    } elseif ($onlyDisposable -and -not $running -and $prot.Level -eq 'None') {
+    } elseif ($onlyDisposable -and -not $running -and $prot.Level -eq 'None' -and (-not $git -or $git.Kind -eq 'None')) {
         $base.Risk = 'Safe'
     } else {
         $base.Risk = 'Attention'
     }
     $base.Note = $notes -join ' '
     Add-PlanItem $base
+}
+
+# Big folders no item covers (info only, never actionable: they are not plan items and have no Id).
+if (-not $SkipBuiltIn -and -not $SkipBigFolders) {
+    Write-Host '  Looking for big folders no item covers (skip with -SkipBigFolders)...'
+    $parents = foreach ($p in $profiles) {
+        $p.FullName; Join-Path $p.FullName 'AppData\Local'; Join-Path $p.FullName 'AppData\Roaming'
+    }
+    # Profile-root items cover loose files only, not the folders below the profile root.
+    $covered = @($items | Where-Object { -not $_.RootFilesOnly } | ForEach-Object Path |
+        Where-Object { $_ -and $_ -notmatch '^[a-z]+://' -and [IO.Path]::IsPathRooted($_) })
+    $bigFolders = @(Get-UncoveredBigFolders -Parents $parents -Covered $covered | Sort-Object Bytes -Descending)
+    foreach ($b in $bigFolders) {
+        Write-AuditLog -Writer $audit -Phase 'Analyze' -TargetId '-' -Path $b.Path -SizeBytes $b.Bytes -Risk 'Info' `
+            -Action 'Classify' -Result 'InfoOnly' -Reason "Big folder not covered by any item. $($b.Hint)"
+    }
 }
 
 # --------------------------------------------------------------- step 3: report
@@ -412,6 +520,7 @@ $plan = [pscustomobject]@{
     Elevated    = $isAdmin
     Disks       = $disks
     Items       = $items
+    BigFolders  = $bigFolders   # info only, never executed
 }
 $plan | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $OutDir 'plan.json') -Encoding UTF8
 
@@ -434,8 +543,31 @@ foreach ($risk in 'Safe', 'Attention', 'Critical') {
     [void]$sb.AppendLine('| Id | Category | Path | Size | Files | Method | Note |')
     [void]$sb.AppendLine('|---|---|---|---|---|---|---|')
     foreach ($i in $group) {
-        $note = ($i.Note + $(if ($i.Skipped) { " Skipped during scan: $($i.SkipSummary)." } else { '' })).Replace('|', '/')
+        $note = ($i.Note + $(if ($i.Skipped) { " Skipped during scan: $($i.SkipSummary)." } else { '' }) +
+            $(if ($i.IndividualApproval -and $i.Method -ne 'ReportOnly' -and $i.Risk -ne 'Critical') { ' **Approve individually.**' } else { '' })).Replace('|', '/')
         [void]$sb.AppendLine("| $($i.Id) | $($i.Category) | ``$($i.Path)`` | $(Format-Bytes $i.SizeBytes) | $($i.Files) | $($i.Method) | $note |")
+    }
+}
+
+# Per-file list, so the user approves profile root scratch files knowing each name.
+foreach ($i in @($items | Where-Object { $_.FileList -and $_.Key -eq 'USR-ROOTSCRATCH' })) {
+    [void]$sb.AppendLine()
+    [void]$sb.AppendLine("## Profile root files - Id $($i.Id) ($($i.Path), $($i.Files) files, $(Format-Bytes $i.SizeBytes))")
+    [void]$sb.AppendLine('Approve individually. Largest first (up to 30):')
+    [void]$sb.AppendLine()
+    foreach ($f in $i.FileList) { [void]$sb.AppendLine("- ``$f``") }
+    if ($i.Files -gt $i.FileList.Count) { [void]$sb.AppendLine("- ... and $($i.Files - $i.FileList.Count) more (dry-run lists every file)") }
+}
+
+if ($bigFolders.Count) {
+    [void]$sb.AppendLine()
+    [void]$sb.AppendLine('## Big folders not covered (info only)')
+    [void]$sb.AppendLine('Not part of the plan and never deleted by this skill. Decide in the app that owns each folder, or pass it as a custom path for a full check.')
+    [void]$sb.AppendLine()
+    [void]$sb.AppendLine('| Path | Size | Files | Hint |')
+    [void]$sb.AppendLine('|---|---|---|---|')
+    foreach ($b in $bigFolders) {
+        [void]$sb.AppendLine("| ``$($b.Path)`` | $(Format-Bytes $b.Bytes) | $($b.Files) | $(([string]$b.Hint).Replace('|', '/')) |")
     }
 }
 $safeTotal = ($items | Where-Object { $_.Risk -eq 'Safe' -and $_.Method -ne 'ReportOnly' } | Measure-Object SizeBytes -Sum).Sum
