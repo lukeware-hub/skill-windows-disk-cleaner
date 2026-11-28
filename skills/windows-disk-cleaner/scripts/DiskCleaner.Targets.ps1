@@ -2,14 +2,28 @@
 #
 # Fields:
 #   Key         stable id prefix
-#   Scope       System | User   (User targets expand once per real profile; {U} = profile path)
+#   Scope       System | User | Current
+#               (User targets expand once per real profile, {U} = profile path; Current = only the
+#               user running the analysis, e.g. dev tools resolved from that user's PATH)
 #   Category    grouping for the report
 #   Path        folder (or file) to clean; '*' segments allowed for app profiles
 #   Include     file-name wildcards to delete (default '*')
 #   MinAgeHours only files older than this are touched (protects running installers / apps)
 #   Risk        Safe | Attention   (Critical items are never in the catalog)
-#   Method      Files | RecycleBin | DeliveryOptimization | ComponentStore | ReportOnly
+#   Method      Files | RecycleBin | DeliveryOptimization | ComponentStore | NativeCommand | ReportOnly
 #   Note        why it is safe / what to watch
+#   Insight     (Files) add the top sub-folders and the files newer than the cutoff to the note
+#   AllowPersonal (Files) the folder lives under a profile root (e.g. {U}\.gradle\caches). Allowed only
+#               inside, never equal to, a user data root, and never with Risk Safe except RootFilesOnly.
+#   RootFilesOnly (Files) loose files directly in the exact profile root; NoRecurse required, and every
+#               name also goes through the keep-list in DiskCleaner.Common.psm1 (Get-ProfileRootKeepList).
+#               The cleanup takes Include/Exclude/MinAgeHours of these targets from this catalog, never
+#               from plan.json.
+#   Exclude     (Files) file-name wildcards never matched
+#   IndividualApproval  the item must be approved by its own Id and name, never in a batch
+#   Tool / PathArgs / CleanArgs / MeasureSub   (NativeCommand) CLI on PATH, arguments that print its
+#               cache folder (read-only), arguments that clean it, and the sub-folder the clean command
+#               really empties (default: the whole folder)
 #
 # Docker Desktop and WSL items are not listed here: they are discovered at analysis time by
 # DiskCleaner.Containers.psm1 (methods DockerPrune, ClusterDelete, WslClean, VhdCompact).
@@ -20,7 +34,7 @@ $PData   = $env:ProgramData
 
 $DiskCleanerTargets = @(
     # ------------------------------------------------------------- system
-    @{ Key='SYS-TEMP'; Scope='System'; Category='Windows temp'; Path="$SysRoot\Temp"; MinAgeHours=24; Risk='Safe'
+    @{ Key='SYS-TEMP'; Scope='System'; Category='Windows temp'; Path="$SysRoot\Temp"; MinAgeHours=24; Risk='Safe'; Insight=$true
        Note='System temp folder. Files newer than 24 h and files in use are skipped.' }
     @{ Key='SYS-WER'; Scope='System'; Category='Error reports'; Path="$PData\Microsoft\Windows\WER\ReportArchive"; MinAgeHours=0; Risk='Safe'
        Note='Already-sent Windows Error Reporting archives.' }
@@ -54,7 +68,7 @@ $DiskCleanerTargets = @(
        Note='Page file. Never deleted. Size is managed in System Properties > Advanced > Performance.' }
 
     # --------------------------------------------------------------- users
-    @{ Key='USR-TEMP'; Scope='User'; Category='User temp'; Path='{U}\AppData\Local\Temp'; MinAgeHours=24; Risk='Safe'
+    @{ Key='USR-TEMP'; Scope='User'; Category='User temp'; Path='{U}\AppData\Local\Temp'; MinAgeHours=24; Risk='Safe'; Insight=$true
        Note='Per-user %TEMP%. Files newer than 24 h and files in use are skipped.' }
     @{ Key='USR-INET'; Scope='User'; Category='Windows caches'; Path='{U}\AppData\Local\Microsoft\Windows\INetCache'; MinAgeHours=0; Risk='Safe'
        Note='WinINet / legacy IE / WebView cache.' }
@@ -90,4 +104,46 @@ $DiskCleanerTargets = @(
     @{ Key='USR-YARN'; Scope='User'; Category='Developer caches'; Path='{U}\AppData\Local\Yarn\Cache'; MinAgeHours=0; Risk='Attention'; Note='Yarn v1 cache.' }
     @{ Key='USR-NUGET'; Scope='User'; Category='Developer caches'; Path='{U}\AppData\Local\NuGet\v3-cache'; MinAgeHours=0; Risk='Attention'; Note='NuGet HTTP cache (not the global packages folder).' }
     @{ Key='USR-PNPM'; Scope='User'; Category='Developer caches'; Path='{U}\AppData\Local\pnpm-cache'; MinAgeHours=0; Risk='Attention'; Note='pnpm metadata cache.' }
+    @{ Key='USR-NPX'; Scope='User'; Category='Developer caches'; Path='{U}\AppData\Local\npm-cache\_npx'; MinAgeHours=24; Risk='Attention'
+       Note='Packages fetched by npx (not touched by "npm cache clean"). The next npx run downloads them again.' }
+    @{ Key='USR-NPMLOGS'; Scope='User'; Category='Developer caches'; Path='{U}\AppData\Local\npm-cache\_logs'; MinAgeHours=24; Risk='Safe'
+       Note='npm debug logs older than 24 h.' }
+    @{ Key='USR-PLAYWRIGHT'; Scope='User'; Category='Developer caches'; Path='{U}\AppData\Local\ms-playwright'; MinAgeHours=0; Risk='Attention'
+       Note='Playwright browser builds. "npx playwright install" downloads them again (hundreds of MB per browser); Playwright tests fail offline until then.' }
+    @{ Key='USR-CYPRESS'; Scope='User'; Category='Developer caches'; Path='{U}\AppData\Local\Cypress\Cache'; MinAgeHours=0; Risk='Attention'
+       Note='Cypress app binaries. The next "npm install" or "npx cypress install" downloads them again; Cypress fails offline until then.' }
+    @{ Key='USR-GRADLE'; Scope='User'; Category='Developer caches'; Path='{U}\.gradle\caches'; MinAgeHours=0; Risk='Attention'; AllowPersonal=$true
+       Note='Gradle dependency and build caches. The next build downloads every dependency again and is slower; run "gradle --stop" first so no daemon holds files.' }
+
+    # Native dev-cache tools (current user only). Offered only when the tool is on PATH and its cache
+    # folder exists and is not empty. The tool cleans its own cache (Go module files are read-only, so
+    # file-by-file deletion would fail). Size is measured read-only; the cleanup measures before/after.
+    @{ Key='DEV-UV'; Scope='Current'; Category='Developer caches'; Method='NativeCommand'; Risk='Attention'
+       Tool='uv'; PathArgs=@('cache', 'dir'); CleanArgs=@('cache', 'clean')
+       Note='uv package cache, cleaned with "uv cache clean". The next uv sync/install downloads packages again. uv waits while another uv process holds the cache.' }
+    @{ Key='DEV-NPMCACHE'; Scope='Current'; Category='Developer caches'; Method='NativeCommand'; Risk='Attention'
+       Tool='npm'; PathArgs=@('config', 'get', 'cache'); CleanArgs=@('cache', 'clean', '--force'); MeasureSub='_cacache'
+       Note='npm package cache, cleaned with "npm cache clean --force". That command empties _cacache only, so the size shown is _cacache; _npx and _logs are separate items. Offline installs need the network afterwards.' }
+    @{ Key='DEV-GOBUILD'; Scope='Current'; Category='Developer caches'; Method='NativeCommand'; Risk='Attention'
+       Tool='go'; PathArgs=@('env', 'GOCACHE'); CleanArgs=@('clean', '-cache')
+       Note='Go build cache, cleaned with "go clean -cache". The next build recompiles everything and is slower.' }
+    @{ Key='DEV-GOMOD'; Scope='Current'; Category='Developer caches'; Method='NativeCommand'; Risk='Attention'
+       Tool='go'; PathArgs=@('env', 'GOMODCACHE'); CleanArgs=@('clean', '-modcache')
+       Note='Go module cache. Its files are read-only, so only "go clean -modcache" removes them. The next build downloads modules again; offline builds fail until then.' }
+    @{ Key='DEV-PNPMSTORE'; Scope='Current'; Category='Developer caches'; Method='NativeCommand'; Risk='Attention'
+       Tool='pnpm'; PathArgs=@('store', 'path'); CleanArgs=@('store', 'prune')
+       Note='pnpm content store, pruned with "pnpm store prune". Only packages no project references are removed, so the real gain is usually lower than the store size.' }
+
+    # Profile root (C:\Users\<u>): loose files only, through the narrow RootFilesOnly gate.
+    @{ Key='USR-ATOMICTMP'; Scope='User'; Category='Profile root leftovers'; Path='{U}'; NoRecurse=$true; RootFilesOnly=$true; AllowPersonal=$true
+       Include=@('.claude.json.tmp.*', '.claude.json.*.tmp'); MinAgeHours=24; Risk='Safe'
+       Note='Orphaned atomic-write temp copies of .claude.json left by Claude Code, older than 24 h. The real .claude.json is never matched.' }
+    @{ Key='USR-ROOTSCRATCH'; Scope='User'; Category='Profile root leftovers'; Path='{U}'; NoRecurse=$true; RootFilesOnly=$true; AllowPersonal=$true
+       IndividualApproval=$true; MinAgeHours=168; Risk='Attention'
+       Include=@('*.txt', '*.log', '*.out', '*.err', '*.tsv', '*.sha', '*.tar', '.claude.json.bak*', '.claude.json.backup-*')
+       Note='Loose scratch files directly in the profile folder (logs, outputs, dumps, old .claude.json backups), older than 7 days, usually left by agents and scripts. Config files, shell histories and documents are never matched. Approve individually after reading the file list.' }
+
+    # This skill's own run folders. The current run is never touched.
+    @{ Key='SELF-RUNS'; Scope='Current'; Category='Disk cleaner logs'; Path="$env:LOCALAPPDATA\WindowsDiskCleaner\runs"; MinAgeHours=168; Risk='Safe'
+       Note='Plans, reports and audit logs of earlier runs of this skill, older than 7 days. The current run folder is excluded.' }
 )

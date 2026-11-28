@@ -1,0 +1,190 @@
+BeforeAll {
+    . (Join-Path $PSScriptRoot 'TestHelpers.ps1')
+    Import-Module $CommonModule -Force
+
+    function New-Ctx([string]$Root, [string[]]$GitDirPrefix = @(), [switch]$DryRun) {
+        return @{
+            RootPrefix = "$Root\"; Cutoff = (Get-Date); MinAgeHours = 0; Include = @('*'); Exclude = @()
+            SkipHiddenSystem = $false; ExcludeDirs = @(); GitDirPrefix = $GitDirPrefix; DryRun = [bool]$DryRun
+            RemoveEmpty = -not $DryRun; Phase = 'Test'; Id = '1'; Risk = 'Attention'; UnsafeName = (Get-UnsafeNamePattern)
+        }
+    }
+
+    # Same unit split as Invoke-DiskCleanup.ps1: the root's own files, then one unit per top-level folder.
+    function Invoke-AllUnits([string]$Root, [hashtable]$Ctx) {
+        $all = @(Invoke-UnitWork -Unit @{ Path = $Root; IsRoot = $true } -Ctx $Ctx)
+        foreach ($d in [IO.DirectoryInfo]::new($Root).EnumerateDirectories()) { $all += Invoke-UnitWork -Unit @{ Path = $d.FullName } -Ctx $Ctx }
+        return $all
+    }
+
+    function New-RepoLayout([string]$Base) {
+        $r = Join-Path $Base 'repo'
+        New-TestFile -Path (Join-Path $r '.git\objects\pack\p.pack') -Size 4000 -Attributes ReadOnly | Out-Null
+        New-TestFile -Path (Join-Path $r '.git\objects\ab\cdef') -Size 100 -Attributes ReadOnly | Out-Null
+        New-TestFile -Path (Join-Path $r '.git\sys.idx') -Size 50 -Attributes 'ReadOnly, System' | Out-Null
+        New-TestFile -Path (Join-Path $r 'src\ro.txt') -Size 30 -Attributes ReadOnly | Out-Null
+        New-TestFile -Path (Join-Path $r 'src\ok.txt') -Size 7 | Out-Null
+        New-TestFile -Path (Join-Path $Base 'sibling\.git\outside.pack') -Size 9 -Attributes ReadOnly | Out-Null
+        return $r
+    }
+}
+
+Describe 'ReadOnly clearing under the approved repo .git folder' {
+    BeforeAll {
+        $base = New-TestRoot
+        $repo = New-RepoLayout $base
+        $results = Invoke-AllUnits $repo (New-Ctx $repo "$repo\.git\")
+        $log = ($results | ForEach-Object { $_.Lines.ToString() }) -join ''
+    }
+    AfterAll { Remove-TestRoot $base }
+
+    It 'deletes read-only git object files and logs ClearReadOnly' {
+        Test-Path -LiteralPath (Join-Path $repo '.git\objects\pack\p.pack') | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $repo '.git\objects\ab\cdef') | Should -BeFalse
+        $log | Should -Match 'ClearReadOnly,Done'
+        ([regex]::Matches($log, 'ClearReadOnly,Done')).Count | Should -Be 2
+    }
+
+    It 'never touches System files, even under .git' {
+        $f = Get-Item -LiteralPath (Join-Path $repo '.git\sys.idx') -Force
+        $f.Attributes -band [IO.FileAttributes]::ReadOnly | Should -Be ([IO.FileAttributes]::ReadOnly)
+        $f.Attributes -band [IO.FileAttributes]::System | Should -Be ([IO.FileAttributes]::System)
+    }
+
+    It 'keeps read-only files outside .git read-only and skipped' {
+        $f = Get-Item -LiteralPath (Join-Path $repo 'src\ro.txt') -Force
+        $f.Attributes -band [IO.FileAttributes]::ReadOnly | Should -Be ([IO.FileAttributes]::ReadOnly)
+        Test-Path -LiteralPath (Join-Path $repo 'src\ok.txt') | Should -BeFalse
+    }
+
+    It 'never goes outside the approved root' {
+        $f = Get-Item -LiteralPath (Join-Path $base 'sibling\.git\outside.pack') -Force
+        $f.Attributes -band [IO.FileAttributes]::ReadOnly | Should -Be ([IO.FileAttributes]::ReadOnly)
+        $results.Escaped | Where-Object { $_ } | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'ReadOnly clearing guards' {
+    BeforeAll { $base = New-TestRoot; $repo = New-RepoLayout $base }
+    AfterAll { Remove-TestRoot $base }
+
+    It 'does nothing without a GitDirPrefix' {
+        $null = Invoke-AllUnits $repo (New-Ctx $repo '')
+        Test-Path -LiteralPath (Join-Path $repo '.git\objects\pack\p.pack') | Should -BeTrue
+    }
+
+    It 'ignores a GitDirPrefix that is not under the unit root' {
+        $sub = Join-Path $repo '.git\objects'
+        $null = Invoke-AllUnits $sub (New-Ctx $sub "$base\sibling\.git\")
+        Test-Path -LiteralPath (Join-Path $repo '.git\objects\pack\p.pack') | Should -BeTrue
+    }
+
+    It 'only reports in dry-run and changes no attribute' {
+        $results = Invoke-AllUnits $repo (New-Ctx $repo "$repo\.git\" -DryRun)
+        $log = ($results | ForEach-Object { $_.Lines.ToString() }) -join ''
+        $log | Should -Match 'ClearReadOnly,WouldClear'
+        $f = Get-Item -LiteralPath (Join-Path $repo '.git\objects\pack\p.pack') -Force
+        $f.Attributes -band [IO.FileAttributes]::ReadOnly | Should -Be ([IO.FileAttributes]::ReadOnly)
+    }
+}
+
+Describe 'ReadOnly clearing in the child repos of an approved workspace' {
+    BeforeAll {
+        $base = New-TestRoot
+        $ws = Join-Path $base 'ws'
+        foreach ($c in 'one', 'org\two') {
+            New-TestFile -Path (Join-Path $ws "$c\.git\objects\pack\p.pack") -Size 400 -Attributes ReadOnly | Out-Null
+            New-TestFile -Path (Join-Path $ws "$c\.git\HEAD") -Size 20 | Out-Null
+            New-TestFile -Path (Join-Path $ws "$c\src\a.txt") -Size 10 | Out-Null
+        }
+        New-TestFile -Path (Join-Path $ws 'one\.git\sys.idx') -Size 50 -Attributes 'ReadOnly, System' | Out-Null
+        New-TestFile -Path (Join-Path $ws 'notes\ro.txt') -Size 30 -Attributes ReadOnly | Out-Null
+        New-TestFile -Path (Join-Path $base 'outside\.git\o.pack') -Size 9 -Attributes ReadOnly | Out-Null
+        $prefixes = @("$ws\one\.git\", "$ws\org\two\.git\", "$base\outside\.git\")
+        $results = Invoke-AllUnits $ws (New-Ctx $ws $prefixes)
+        $log = ($results | ForEach-Object { $_.Lines.ToString() }) -join ''
+    }
+    AfterAll { Remove-TestRoot $base }
+
+    It 'deletes the read-only pack files of every child repo' {
+        Test-Path -LiteralPath (Join-Path $ws 'one\.git\objects\pack\p.pack') | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $ws 'org\two\.git\objects\pack\p.pack') | Should -BeFalse
+        ([regex]::Matches($log, 'ClearReadOnly,Done')).Count | Should -Be 2
+    }
+
+    It 'never touches System files or read-only files outside a .git' {
+        (Get-Item -LiteralPath (Join-Path $ws 'one\.git\sys.idx') -Force).Attributes -band [IO.FileAttributes]::System |
+            Should -Be ([IO.FileAttributes]::System)
+        (Get-Item -LiteralPath (Join-Path $ws 'notes\ro.txt') -Force).Attributes -band [IO.FileAttributes]::ReadOnly |
+            Should -Be ([IO.FileAttributes]::ReadOnly)
+    }
+
+    It 'ignores a prefix outside the approved root' {
+        (Get-Item -LiteralPath (Join-Path $base 'outside\.git\o.pack') -Force).Attributes -band [IO.FileAttributes]::ReadOnly |
+            Should -Be ([IO.FileAttributes]::ReadOnly)
+    }
+
+    It 'only reports in dry-run' {
+        $b2 = New-TestRoot
+        $w2 = Join-Path $b2 'ws'
+        New-TestFile -Path (Join-Path $w2 'a\.git\p.pack') -Size 10 -Attributes ReadOnly | Out-Null
+        $r = Invoke-AllUnits $w2 (New-Ctx $w2 @("$w2\a\.git\") -DryRun)
+        (($r | ForEach-Object { $_.Lines.ToString() }) -join '') | Should -Match 'ClearReadOnly,WouldClear'
+        (Get-Item -LiteralPath (Join-Path $w2 'a\.git\p.pack') -Force).Attributes -band [IO.FileAttributes]::ReadOnly |
+            Should -Be ([IO.FileAttributes]::ReadOnly)
+        Remove-TestRoot $b2
+    }
+}
+
+Describe 'Remove-EmptyDirectories' {
+    BeforeAll {
+        $base = New-TestRoot
+        $r = Join-Path $base 'approved'
+        New-Item -ItemType Directory -Path (Join-Path $r 'a\b\c'), (Join-Path $r 'e') -Force | Out-Null
+        New-TestFile -Path (Join-Path $r 'd\keep.txt') | Out-Null
+        $outside = Join-Path $base 'outside'
+        New-Item -ItemType Directory -Path (Join-Path $outside 'empty-inside') -Force | Out-Null
+        New-Item -ItemType Junction -Path (Join-Path $r 'j') -Target $outside | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $base 'sibling-empty') | Out-Null
+    }
+    AfterAll { Remove-TestRoot $base }
+
+    It 'removes empty folders bottom-up, keeps non-empty ones and the junction' {
+        $out = @(Remove-EmptyDirectories -Root $r -IncludeRoot)
+        foreach ($p in 'a\b\c', 'a\b', 'a', 'e') { Test-Path -LiteralPath (Join-Path $r $p) | Should -BeFalse }
+        Test-Path -LiteralPath (Join-Path $r 'd\keep.txt') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $r 'j') | Should -BeTrue
+        Test-Path -LiteralPath $r | Should -BeTrue
+        ($out | Where-Object Result -eq 'Deleted').Count | Should -Be 4
+    }
+
+    It 'never follows the junction and never leaves the root' {
+        Test-Path -LiteralPath (Join-Path $outside 'empty-inside') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $base 'sibling-empty') | Should -BeTrue
+    }
+
+    It 'reports without deleting in dry-run' {
+        New-Item -ItemType Directory -Path (Join-Path $r 'z\y') -Force | Out-Null
+        $out = @(Remove-EmptyDirectories -Root $r -DryRun)
+        ($out | Where-Object Result -eq 'WouldDelete').Count | Should -Be 2
+        Test-Path -LiteralPath (Join-Path $r 'z\y') | Should -BeTrue
+    }
+
+    It 'removes the root itself only with -IncludeRoot once it is empty' {
+        [IO.Directory]::Delete((Join-Path $r 'j'), $false)
+        Remove-Item -LiteralPath (Join-Path $r 'd\keep.txt') -Force
+        $null = Remove-EmptyDirectories -Root $r
+        Test-Path -LiteralPath $r | Should -BeTrue
+        $null = Remove-EmptyDirectories -Root $r -IncludeRoot
+        Test-Path -LiteralPath $r | Should -BeFalse
+        Test-Path -LiteralPath $outside | Should -BeTrue
+    }
+
+    It 'refuses a junction as the root' {
+        $j2 = Join-Path $base 'j2'
+        New-Item -ItemType Junction -Path $j2 -Target $outside | Out-Null
+        $out = @(Remove-EmptyDirectories -Root $j2 -IncludeRoot)
+        $out[0].Result | Should -Be 'Skipped'
+        Test-Path -LiteralPath (Join-Path $outside 'empty-inside') | Should -BeTrue
+    }
+}

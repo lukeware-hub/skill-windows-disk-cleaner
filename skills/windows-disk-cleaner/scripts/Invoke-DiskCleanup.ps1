@@ -15,7 +15,14 @@
         deleting it: still under the root, not a symlink/junction, not a reserved name.
       * Runs top-level folders of a file target in parallel (-ThrottleLimit, PowerShell 7+).
       * Files in use, read-only/system files and access-denied files are skipped,
-        never forced (no attribute changes, no ownership changes, no process kills).
+        never forced (no ownership changes, no process kills). Attributes are never changed,
+        except ReadOnly (never System) on files under '<root>\.git\' of an approved custom git
+        repo, cleared right before deletion and logged as 'ClearReadOnly'.
+      * Custom items: the git state is re-checked first (any change to what would be lost since
+        the analysis is refused), empty folders left inside the approved root are removed
+        afterwards, and only a deleted worktree's own admin folder is removed from its parent repo.
+      * NativeCommand items run the tool's own clean command (uv, npm, go, pnpm) taken from the
+        catalog, never from plan.json, after re-checking that the cache folder is unchanged.
       * Aborts the whole run on unexpected behaviour (a path escaping its root, or
         more than -MaxUnexpectedErrors unknown errors).
       * Windows components only through native tools (Clear-RecycleBin,
@@ -43,92 +50,11 @@ param(
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'DiskCleaner.Common.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'DiskCleaner.Containers.psm1') -Force
+. (Join-Path $PSScriptRoot 'DiskCleaner.Targets.ps1')   # catalog: native commands and root-file patterns come from here
 $script:UnsafeNamePattern = Get-UnsafeNamePattern
-
-# Deletes one work unit (a top-level folder, the root's own files, or a single file) and returns
-# counters plus its audit lines. Self-contained so it can run in a parallel runspace.
-# Per-entry checks: stays under the approved root, no symlink/junction, no reserved name,
-# old enough, not read-only/system; files in use or denied are skipped, never forced.
-$script:UnitWork = {
-    param($Unit, $Ctx)
-    $res = [pscustomobject]@{ Deleted = 0; Freed = [int64]0; Skipped = 0; Errors = 0; Escaped = $null
-                              Lines = [System.Text.StringBuilder]::new() }
-    $ic = [StringComparison]::OrdinalIgnoreCase
-    $log = {
-        param($path, $size, $action, $result, $reason)
-        $q = { param($s) '"' + ([string]$s).Replace('"', '""') + '"' }
-        [void]$res.Lines.AppendLine((@((Get-Date).ToString('yyyy-MM-ddTHH:mm:ss.fffK'), $Ctx.Phase, $Ctx.Id,
-            (& $q $path), $size, $Ctx.Risk, $action, $result, (& $q $reason)) -join ','))
-    }
-    $skip = { param($path, $size, $reason) $res.Skipped++; & $log $path $size 'None' 'Skipped' $reason }
-    $file = {
-        param([IO.FileInfo]$f)
-        $match = $false
-        foreach ($pat in $Ctx.Include) { if ($f.Name -like $pat) { $match = $true; break } }
-        if (-not $match) { return }
-        if ($f.LastWriteTime -gt $Ctx.Cutoff) { & $skip $f.FullName 0 "Newer than $($Ctx.MinAgeHours) h"; return }
-        if ($f.Attributes -band ([IO.FileAttributes]::ReadOnly -bor [IO.FileAttributes]::System)) {
-            & $skip $f.FullName $f.Length 'Read-only/system attribute (not altered)'; return
-        }
-        $size = $f.Length
-        if ($Ctx.DryRun) { $res.Deleted++; $res.Freed += $size; & $log $f.FullName $size 'Delete' 'WouldDelete' ''; return }
-        try {
-            $f.Delete()
-            $res.Deleted++; $res.Freed += $size
-            & $log $f.FullName $size 'Delete' 'Deleted' ''
-        } catch [System.UnauthorizedAccessException] {
-            $res.Skipped++; & $log $f.FullName $size 'Delete' 'Skipped' 'Access denied (permissions not bypassed)'
-        } catch [System.IO.IOException] {
-            $res.Skipped++; & $log $f.FullName $size 'Delete' 'Skipped' 'In use (not forced)'
-        } catch {
-            $res.Errors++; & $log $f.FullName $size 'Delete' 'Error' $_.Exception.Message
-        }
-    }
-
-    if ($Unit.IsFile) { & $file ([IO.FileInfo]::new($Unit.Path)); return $res }
-
-    $start = [IO.DirectoryInfo]::new($Unit.Path)
-    if (-not $start.FullName.Equals($Ctx.RootPrefix.TrimEnd('\'), $ic) -and -not $start.FullName.StartsWith($Ctx.RootPrefix, $ic)) {
-        $res.Escaped = $start.FullName; return $res
-    }
-    if ($start.Attributes -band [IO.FileAttributes]::ReparsePoint) { & $skip $start.FullName 0 'Symlink/junction not followed'; return $res }
-    if ($start.Name -match $Ctx.UnsafeName) { & $skip $start.FullName 0 'Reserved device name or trailing dot/space (not handled)'; return $res }
-
-    $dirs = [System.Collections.Generic.List[IO.DirectoryInfo]]::new()
-    if (-not $Unit.IsRoot) { $dirs.Add($start) }
-    $stack = [System.Collections.Generic.Stack[IO.DirectoryInfo]]::new()
-    $stack.Push($start)
-    while ($stack.Count) {
-        $d = $stack.Pop()
-        try {
-            foreach ($e in $d.EnumerateFileSystemInfos()) {
-                if (-not $e.FullName.StartsWith($Ctx.RootPrefix, $ic)) { $res.Escaped = $e.FullName; return $res }
-                if ($e.Attributes -band [IO.FileAttributes]::ReparsePoint) { & $skip $e.FullName 0 'Symlink/junction not followed'; continue }
-                if ($e.Name -match $Ctx.UnsafeName) { & $skip $e.FullName 0 'Reserved device name or trailing dot/space (not handled)'; continue }
-                if ($e -is [IO.DirectoryInfo]) {
-                    if (-not $Unit.IsRoot) { $dirs.Add($e); $stack.Push($e) }
-                    continue
-                }
-                & $file $e
-            }
-        } catch {
-            & $skip $d.FullName 0 "Not readable: $($_.Exception.GetType().Name)"
-        }
-    }
-    # Deepest folders first; only folders that ended up empty are removed, never the approved root.
-    if ($Ctx.RemoveEmpty) {
-        for ($i = $dirs.Count - 1; $i -ge 0; $i--) {
-            try {
-                if (-not $dirs[$i].EnumerateFileSystemInfos().GetEnumerator().MoveNext()) {
-                    $dirs[$i].Delete()
-                    & $log $dirs[$i].FullName 0 'RemoveEmptyDir' 'Deleted' ''
-                }
-            } catch { }
-        }
-    }
-    return $res
-}
-
+# The deletion work unit lives in DiskCleaner.Common.psm1 (Invoke-UnitWork / Get-UnitWorkText) so it
+# can be unit-tested; it stays self-contained so it can run in a parallel runspace.
+$script:UnitWorkText = Get-UnitWorkText
 $plan = Get-Content -LiteralPath $PlanPath -Raw | ConvertFrom-Json
 $runDir = Split-Path -Parent (Resolve-Path -LiteralPath $PlanPath).ProviderPath
 $audit = New-AuditLog -Path (Join-Path $runDir 'audit.csv')
@@ -144,7 +70,9 @@ function Get-RunOrder($i) {
     if ($order.ContainsKey([string]$i.Method)) { return $order[[string]$i.Method] }
     return 0
 }
-$selected = @($plan.Items | Where-Object { $_.Id -in $Approve -or ($ApproveAllSafe -and $_.Risk -eq 'Safe') } |
+# -ApproveAllSafe never picks custom paths or items that need individual approval.
+$selected = @($plan.Items | Where-Object { $_.Id -in $Approve -or
+        ($ApproveAllSafe -and $_.Risk -eq 'Safe' -and $_.Source -ne 'Custom' -and -not $_.IndividualApproval) } |
     Sort-Object @{ e = { Get-RunOrder $_ } }, Id)
 if (-not $selected) { throw 'Nothing approved. Pass -Approve <ids> or -ApproveAllSafe.' }
 
@@ -158,7 +86,16 @@ Write-Host '=== Pre-execution estimate ===' -ForegroundColor Yellow
 foreach ($i in $runnable) {
     $size = if ($i.Method -eq 'ComponentStore') { 'unknown (DISM)' } else { Format-Bytes $i.SizeBytes }
     Write-Host ("  [{0}] {1,-9} {2,14}  {3} - {4}" -f $i.Id, $i.Risk, $size, $i.Category, $i.Path)
+    if ($i.Method -eq 'NativeCommand') { Write-Host "        would run: $($i.Command)" }
+    if ($i.GitRisk -eq 'Loss') {
+        Write-Host "        WARNING: git work will be lost here. Approve this Id on its own, naming the folder and the loss." -ForegroundColor Red
+        Write-Host "        $(($i.Note -split '(?<=\.) ')[0])" -ForegroundColor Red
+    } elseif ($i.IndividualApproval) {
+        Write-Host '        Needs individual approval naming this item (never part of a batch).' -ForegroundColor Yellow
+    }
 }
+$gitLoss = @($runnable | Where-Object GitRisk -eq 'Loss')
+if ($gitLoss) { Write-Host "GIT_LOSS=$(($gitLoss | ForEach-Object Id) -join ',')" }
 foreach ($i in $refused) { Write-Host ("  [{0}] REFUSED ({1}/{2}) {3}" -f $i.Id, $i.Risk, $i.Method, $i.Path) -ForegroundColor Red }
 
 # Docker / WSL side effects the user must know before confirming.
@@ -249,7 +186,7 @@ foreach ($item in $selected) {
         Write-AuditLog -Writer $audit -Phase $mode -TargetId $item.Id -Path $item.Path -SizeBytes 0 -Risk $item.Risk -Action 'None' -Result 'Refused' -Reason $r.Detail
         continue
     }
-    $noAdminNeeded = $item.Method -in 'DockerPrune', 'ClusterDelete', 'WslClean'
+    $noAdminNeeded = $item.Method -in 'DockerPrune', 'ClusterDelete', 'WslClean', 'NativeCommand'
     if (-not $isAdmin -and -not $noAdminNeeded -and ($item.Method -ne 'Files' -or -not (Test-PathUnder $item.Path $env:USERPROFILE))) {
         $r.Status = 'Skipped'; $r.Detail = 'Requires elevation'
         Write-AuditLog -Writer $audit -Phase $mode -TargetId $item.Id -Path $item.Path -SizeBytes 0 -Risk $item.Risk -Action 'None' -Result 'Skipped' -Reason $r.Detail
@@ -260,27 +197,74 @@ foreach ($item in $selected) {
     switch ($item.Method) {
         'Files' {
             $root = ConvertTo-NormalPath $item.Path
-            $prot = Get-PathProtection $root
-            if ($prot.Level -eq 'Critical' -or ($prot.Level -eq 'Personal' -and -not $item.AllowPersonal)) {
-                Stop-Run "Approved root failed protection re-check: $root ($($prot.Reason))"
+            $rootOnly = [bool]$item.RootFilesOnly
+            $catalog = $null
+            if ($rootOnly) {
+                # Narrow profile-root gate: exact root of a real profile, no recursion, and the patterns
+                # come from the catalog (plus the keep-list), never from plan.json.
+                $catalog = @($DiskCleanerTargets | Where-Object { $_.Key -eq $item.Key -and $_.RootFilesOnly }) | Select-Object -First 1
+                if (-not $catalog -or $item.Source -ne 'BuiltIn' -or -not (Test-ProfileRootFilesTarget -Path $root -NoRecurse $true)) {
+                    Stop-Run "Profile-root item failed its re-check: $root (key $($item.Key))"
+                }
+            } else {
+                $prot = Get-PathProtection $root
+                if ($prot.Level -eq 'Critical' -or ($prot.Level -eq 'Personal' -and -not $item.AllowPersonal)) {
+                    Stop-Run "Approved root failed protection re-check: $root ($($prot.Reason))"
+                }
+                if ($prot.Level -eq 'Personal' -and $item.Source -eq 'BuiltIn' -and (Test-IsPersonalRoot $root)) {
+                    Stop-Run "Built-in item points at a user data root: $root"
+                }
             }
             if (Test-ReparseInChain $root) { Stop-Run "Approved root is or goes through a symlink/junction: $root" }
             if (-not (Test-Path -LiteralPath $root)) { $r.Status = 'Skipped'; $r.Detail = 'Path no longer exists'; break }
+            $isLeaf = Test-Path -LiteralPath $root -PathType Leaf
+            $isCustom = $item.Source -eq 'Custom'
+
+            # Custom items: re-check git now. Any change to what would be lost since the analysis (new
+            # commits, edits, stash, ignored files, nested repos) was not part of what the user approved,
+            # so the item is refused - also when it already had a loss that has since grown.
+            $gitPrefix = @()
+            $worktrees = @()
+            if ($isCustom -and -not $isLeaf) {
+                $g = Get-GitSummary -Path $root
+                $planKind = if ($item.GitKind) { [string]$item.GitKind } else { '' }
+                $nowKind = if ($g.Kind -in 'Repo', 'Worktree', 'Submodule') { $g.Kind } else { '' }
+                $planState = if ($item.PSObject.Properties['GitState'] -and $item.GitState) { [string]$item.GitState } else { '' }
+                if (($g.Risk -eq 'Loss' -and $item.GitRisk -ne 'Loss') -or $nowKind -ne $planKind -or $g.State -ne $planState) {
+                    $r.Status = 'Refused'; $r.Detail = "Git state changed since the analysis: $($g.Note) Re-run the analysis and ask the user again."
+                    Write-ItemAudit $item $r 'GitRecheck'
+                    break
+                }
+                # ReadOnly may be cleared under the .git folder of the item and of every nested repo; the
+                # check above already made sure these are exactly the repos the user approved.
+                $gitPrefix = @(Get-GitDirPrefixes -Root $root -Summary $g)
+                # Worktrees whose metadata must go: the item itself, and nested worktrees of repos outside it.
+                if ($item.GitKind -eq 'Worktree' -and $item.GitParent) {
+                    $worktrees += [pscustomobject]@{ Path = $root; ParentRepo = [string]$item.GitParent }
+                }
+                $worktrees += @(Get-ChildWorktreesOutside -Root $root -Summary $g | ForEach-Object { [pscustomobject]@{ Path = $_.Path; ParentRepo = $_.ParentRepo } })
+            }
 
             # The root passed the protection check above, which also refuses any root that contains a
             # protected or personal folder, so everything below it shares that verdict. Each top-level
             # entry becomes one work unit and units run in parallel.
-            $isLeaf = Test-Path -LiteralPath $root -PathType Leaf
-            $recurse = -not $item.NoRecurse
+            $recurse = if ($rootOnly) { $false } else { -not $item.NoRecurse }
+            $include = if ($catalog) { [string[]]$catalog.Include } else { [string[]]$item.Include }
+            $minAge = if ($catalog) { [double]$catalog.MinAgeHours } else { [double]$item.MinAgeHours }
+            $exclude = if ($catalog) { @(@($catalog.Exclude) + @(Get-ProfileRootKeepList) | Where-Object { $_ }) } else { @($item.Exclude | Where-Object { $_ }) }
             $ctx = @{
-                RootPrefix  = if ($isLeaf) { (Split-Path -Parent $root) + '\' } else { "$root\" }
-                Cutoff      = (Get-Date).AddHours(-[double]$item.MinAgeHours)
-                MinAgeHours = [double]$item.MinAgeHours
-                Include     = [string[]]$item.Include
-                DryRun      = [bool]$DryRun
-                RemoveEmpty = -not $DryRun -and -not $isLeaf -and $recurse -and (@($item.Include) -join '') -eq '*'
-                Phase       = $mode; Id = [string]$item.Id; Risk = $item.Risk
-                UnsafeName  = $script:UnsafeNamePattern
+                RootPrefix       = if ($isLeaf) { (Split-Path -Parent $root) + '\' } else { "$root\" }
+                Cutoff           = (Get-Date).AddHours(-$minAge)
+                MinAgeHours      = $minAge
+                Include          = $include
+                Exclude          = [string[]]$exclude
+                SkipHiddenSystem = $rootOnly
+                ExcludeDirs      = [string[]]@(@($item.ExcludeDirs) + $runDir | Where-Object { $_ } | ForEach-Object { ConvertTo-NormalPath $_ })
+                GitDirPrefix     = $gitPrefix
+                DryRun           = [bool]$DryRun
+                RemoveEmpty      = -not $DryRun -and -not $isLeaf -and $recurse -and (@($include) -join '') -eq '*'
+                Phase            = $mode; Id = [string]$item.Id; Risk = $item.Risk
+                UnsafeName       = $script:UnsafeNamePattern
             }
             $units = [System.Collections.Generic.List[object]]::new()
             if ($isLeaf) {
@@ -307,14 +291,64 @@ foreach ($item in $selected) {
             }
             $script:done = 0
             if ($PSVersionTable.PSVersion.Major -ge 7) {
-                $workText = $script:UnitWork.ToString()
+                $workText = $script:UnitWorkText
                 $units | ForEach-Object -ThrottleLimit $ThrottleLimit -Parallel {
                     & ([scriptblock]::Create($using:workText)) $_ $using:ctx
                 } | ForEach-Object { & $handle $_ }
             } else {
-                foreach ($u in $units) { & $handle (& $script:UnitWork $u $ctx) }
+                foreach ($u in $units) { & $handle (Invoke-UnitWork -Unit $u -Ctx $ctx) }
+            }
+
+            # Custom items: folders left empty inside the approved root go too (the root itself as well,
+            # unless it is a user data root such as Downloads). Never through symlinks/junctions.
+            if ($isCustom -and -not $isLeaf -and -not $DryRun) {
+                $canRoot = -not (Test-IsPersonalRoot $root) -and (Get-PathProtection $root).Level -ne 'Critical'
+                foreach ($e in Remove-EmptyDirectories -Root $root -IncludeRoot:$canRoot) {
+                    Write-AuditLog -Writer $audit -Phase $mode -TargetId $item.Id -Path $e.Path -SizeBytes 0 -Risk $item.Risk `
+                        -Action 'RemoveEmptyDir' -Result $e.Result -Reason $e.Reason
+                }
+            }
+            # A deleted worktree leaves metadata in its parent repo: remove only that worktree's admin
+            # folder (never 'git worktree prune', which would also drop other worktrees that are offline).
+            # Remove-GitWorktreeAdmin refuses while the worktree folder still exists.
+            foreach ($wt in $worktrees) {
+                if ($DryRun) {
+                    Write-AuditLog -Writer $audit -Phase $mode -TargetId $item.Id -Path $wt.ParentRepo -SizeBytes 0 -Risk $item.Risk `
+                        -Action 'RemoveWorktreeAdmin' -Result 'WouldRun' -Reason "after the worktree folder $($wt.Path) is deleted"
+                } else {
+                    $w = Remove-GitWorktreeAdmin -ParentRepo $wt.ParentRepo -WorktreePath $wt.Path
+                    $where = if ($w.AdminDir) { $w.AdminDir } else { $wt.ParentRepo }
+                    Write-AuditLog -Writer $audit -Phase $mode -TargetId $item.Id -Path $where -SizeBytes 0 -Risk $item.Risk `
+                        -Action 'RemoveWorktreeAdmin' -Result $w.Result -Reason $w.Reason
+                    Write-Host "  worktree metadata of $($wt.Path) in $($wt.ParentRepo)`: $($w.Result)$(if ($w.Reason) { " ($($w.Reason))" })"
+                }
             }
             $r.Status = 'Done'
+        }
+        'NativeCommand' {
+            # The command comes from the catalog, never from plan.json, and the cache folder must be
+            # the one the user approved.
+            $t = @($DiskCleanerTargets | Where-Object { $_.Key -eq $item.Key -and $_.Method -eq 'NativeCommand' }) | Select-Object -First 1
+            $n = if ($t) { Resolve-NativeCacheTarget -Target $t } else { $null }
+            if (-not $t) { $r.Status = 'Refused'; $r.Detail = "Unknown native target $($item.Key)" }
+            elseif (-not $n) { $r.Status = 'Skipped'; $r.Detail = 'Tool or cache folder no longer available, or the cache is empty' }
+            elseif ($n.Blocked) { $r.Status = 'Refused'; $r.Detail = $n.Blocked }
+            elseif (-not $n.Path.Equals((ConvertTo-NormalPath $item.Path), [StringComparison]::OrdinalIgnoreCase)) {
+                $r.Status = 'Refused'; $r.Detail = "Cache folder changed since the analysis (now $($n.Path))"
+            } elseif ($DryRun) {
+                $r.Status = 'DryRun'; $r.FreedBytes = $n.SizeBytes; $r.Detail = "would run: $($n.Command)"
+            } else {
+                Write-Host "  Running: $($n.Command)"
+                $o = Invoke-NativeTool -Exe $n.Exe -ToolArgs ([string[]]$t.CleanArgs) -TimeoutSec 3600
+                $after = if (Test-Path -LiteralPath $n.MeasurePath) { (Measure-Tree $n.MeasurePath).Bytes } else { [int64]0 }
+                $r.FreedBytes = [math]::Max([int64]0, $n.SizeBytes - $after)
+                $r.Status = if ($o.Code -eq 0) { 'Done' } else { 'Error' }
+                # Last line of stdout on success, of stderr on failure; the other stream when that one is empty.
+                if ($o.Code -eq 0) { $first = @($o.Out); $second = @($o.Err) } else { $first = @($o.Err); $second = @($o.Out) }
+                $tail = if ($first.Count) { $first[-1] } elseif ($second.Count) { $second[-1] } else { '' }
+                $r.Detail = "$($n.Command): exit $($o.Code). $tail Size $(Format-Bytes $n.SizeBytes) -> $(Format-Bytes $after)."
+            }
+            Write-ItemAudit $item $r "NativeCommand: $(if ($n) { $n.Command } else { $item.Command })"
         }
         'RecycleBin' {
             $letter = $item.Path.Substring(0, 1)
