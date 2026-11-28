@@ -95,7 +95,8 @@ Nada é apagado sem: levantamento -> estimativa de ganho -> sua confirmação.
     Levantamento só leitura: discos, temporários do Windows e de todos os usuários
     (com as subpastas que mais ocupam o %TEMP%), Windows Update, relatórios de erro,
     crash dumps, logs antigos, Lixeira, caches de navegadores, apps e ferramentas de dev
-    (uv, npm, Go, pnpm, Playwright, Cypress, Gradle), sobras na raiz do perfil e os logs
+    (uv, npm, Go, pnpm, Playwright, Cypress, Gradle), lixo do Windows (logs antigos,
+    temporários de serviços, cache dos apps da Loja), sobras na raiz do perfil e os logs
     antigos desta skill. Gera relatório com Id, tamanho e risco (Seguro / Atenção /
     Crítico) de cada item, mais uma lista só informativa de pastas grandes que nenhum
     item cobre. Pode levar vários minutos.
@@ -129,8 +130,10 @@ Nada é apagado sem: levantamento -> estimativa de ganho -> sua confirmação.
 Também funciona em linguagem natural: "limpar disco", "liberar espaço", "C: cheio",
 "o que posso apagar?", "analisar a pasta D:\builds".
 
-Nunca apagados: C:\Windows (exceto Temp/Update/dumps/logs), Program Files, boot e
-recuperação, registro, pagefile/hiberfil, credenciais, .ssh e dados pessoais sem aprovação.
+Nunca apagados: C:\Windows (exceto Temp/Update/dumps/logs e as pastas de lixo listadas),
+Program Files, boot e recuperação, pagefile/hiberfil, credenciais, .ssh e dados pessoais
+sem aprovação. O registro nunca é editado, exceto o valor StateFlags0651 do Disk Cleanup
+(sempre restaurado). Itens novos do Windows nunca apagam nada que afete o Windows ou um app.
 Nunca editados: configurações do Docker Desktop e o .wslconfig.
 Logs de auditoria: %LOCALAPPDATA%\WindowsDiskCleaner\runs\<data>\
 ```
@@ -148,6 +151,7 @@ the symlink/junction guard and the audit log; ad-hoc commands bypass all of that
 | `scripts/DiskCleaner.Common.psm1` | Safety layer: protection lists, per-file gate, safe walker, measurement, deletion work unit, empty-folder removal, git state, native dev-cache tools, audit log. |
 | `scripts/DiskCleaner.Targets.ps1` | Built-in catalog of cleanup targets (edit here to add targets). |
 | `scripts/DiskCleaner.Containers.psm1` | Docker Desktop + WSL: local-context guard, cluster detection, WSL inside cleanup, VHDX compaction. |
+| `scripts/DiskCleaner.CleanMgr.psm1` | Native Disk Cleanup (`CleanMgr` method): the only place that writes the registry (`StateFlags0651`, restored) and the only place that starts `cleanmgr.exe`. |
 
 Run output lands in `%LOCALAPPDATA%\WindowsDiskCleaner\runs\<timestamp>\` unless `-OutDir` is given.
 
@@ -213,6 +217,46 @@ root (never recursive), matching their patterns, and never a name on the keep-li
 `.git-for-windows-updater`, `skills-lock.json`, `AGENTS.md`, `CLAUDE.md`, `*.md`, `*.patch`, `*.diff`,
 `NTUSER*`, `ntuser*`, `desktop.ini`, nor any Hidden+System file. Never propose other profile-root
 files for deletion on your own.
+
+#### No-impact rule for Windows junk (items `WIN-*` and `CM-*`)
+
+The skill must never delete anything that impacts Windows or any application through the new
+Windows junk items. "Impact" is any change a person or program could notice afterwards: slower boot
+or app start, a sign-in asked again, lost offline data, lost ability to roll back, reset, repair,
+uninstall or diagnose, or a component an app loads. Junk is only what Windows and apps no longer
+read: rotated/old logs, temp files of finished processes, caches that are not used for state. This
+is the admission test for every `WIN-*` / `CM-*` item; an item that cannot pass it is not added (so
+never propose Prefetch, archived event logs, `IconCache.db`, Store app `LocalCache`, or Disk Cleanup
+handlers such as Previous Installations, Device Driver Packages, Update Cleanup). It applies only to
+these new items: existing items (`SYS-*`, `USR-*`, `DEV-*`, ...) keep their own warnings and
+confirmation flow.
+
+#### Built-in items added in 0.4.0 (Windows junk)
+
+Present them to the user grouped as "Lixo do Windows". Without an elevated shell the System-scope
+items appear as report-only rows ("Skipped: needs an elevated shell."), not dropped.
+
+| Key | Method | Risk | What it does |
+|---|---|---|---|
+| `WIN-SVCTEMP` | Files (System) | Safe | Temp folders of Windows services (`LocalService`, `NetworkService`, `config\systemprofile`), files older than 24 h. |
+| `WIN-LOGS` | Files (System) | Safe | `Windows\Logs\<WindowsUpdate, MoSetup, NetSetup, SIH, waasmedic, DPX, WinREAgent, PITR, SetupDiag>`: `*.log *.etl *.txt *.cab` older than 30 days. |
+| `WIN-PANTHER` | Files (System) | Safe | `Windows\Panther` setup logs (`*.log *.etl *.txt`) older than 30 days; `*.xml` unattend files never matched. |
+| `WIN-SETUPAPI` | Files (System) | Safe | Rotated `setupapi.*.log` directly in `Windows\INF`, older than 30 days; the live `setupapi.dev/app/setup/offline.log` are never matched. |
+| `WIN-DEBUG` | Files (System) | Safe | `*.log *.bak` directly in `Windows\Debug`, older than 30 days. |
+| `WIN-RDPCACHE` | Files (each profile) | Safe | Remote Desktop image cache (`Terminal Server Client\Cache`), older than 24 h; locked files of an open session are skipped. |
+| `WIN-ELEVDIAG` | Files (each profile) | Safe | `AppData\Local\ElevatedDiagnostics`: leftovers of finished troubleshooters, older than 24 h. |
+| `WIN-BURN` | Files (each profile) | Safe | `Microsoft\Windows\Burn\Burn`: files staged for a disc burn that never happened, older than 24 h. |
+| `WIN-STORETEMP` | Files (each profile) | Attention | Store apps: only `AC\INetCache`, `AC\Temp` and `TempState` of each package, older than 24 h; never `LocalCache`, `LocalState` or settings. Denylisted system packages are not listed. Close the app for the full effect. |
+| `CM-UPGLOGS` | CleanMgr | Safe | Native Disk Cleanup handler `Windows Upgrade Log Files`. |
+| `CM-SETUPTMP` | CleanMgr | Safe | Native Disk Cleanup handler `Temporary Setup Files`. |
+
+`CleanMgr` items are offered only when the handler key exists under
+`HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches`, and need an elevated shell.
+Their estimate shows the gain as `unknown (cleanmgr)`: the real gain is the system-drive free-space
+delta measured after the run (their folders overlap `WIN-LOGS` / `WIN-PANTHER`, so measuring them
+would count the same bytes twice). The cleanup runs `cleanmgr.exe /sagerun:0651` once for all
+approved `CM-*` items. Tell the user cleanmgr may show its own progress window and can take a while;
+run it with `run_in_background`.
 
 #### Big folders not covered (info only)
 
@@ -374,6 +418,15 @@ Give the paths of `audit.csv`, `report.md` and `result.json`.
   any drive root and any **ancestor** of a protected path (e.g. `C:\Users`).
 - **Deletion allowlist under protected roots:** `Windows\Temp`, `SoftwareDistribution\Download`,
   `Minidump`, `LiveKernelReports`, `MEMORY.DMP`, rotated `Logs\CBS` / `Logs\DISM`, WER ReportArchive/Queue/Temp.
+  Plus narrow, pattern-restricted entries for the `WIN-*` folders (service temp folders, the nine
+  `Windows\Logs\*` sub-folders, `Panther`, `INF`, `Debug`) and, inside each profile, only
+  `Packages\*\AC\INetCache`, `AC\Temp` and `TempState`. Each entry carries its own include/exclude
+  patterns, minimum age and no-recurse flag, and the per-file gate enforces them, also for custom
+  paths (a custom path on `C:\Windows\INF` can still delete only rotated `setupapi.*.log` older than
+  30 days). `Packages` stays a critical root: wildcard segments match one path segment, and the
+  denylisted system packages (`Microsoft.AAD.BrokerPlugin_*`, `ShellExperienceHost`,
+  `StartMenuExperienceHost`, `CloudExperienceHost`, `WindowsStore`, `MicrosoftWindows.Client.*`,
+  `Search`, `LockApp`, `SecHealthUI`, ...; full list in `Get-StorePackageDenyList`) stay protected.
 - **User data** (profile root, Desktop, Documents, Downloads, Pictures, Videos, Music, OneDrive,
   source/repos...) is never Safe; only deleted when the user approved that exact custom item. Narrow
   exceptions: the two `RootFilesOnly` items (loose files in the exact profile root, non-recursive,
@@ -413,6 +466,14 @@ Give the paths of `audit.csv`, `report.md` and `result.json`.
 - The current run folder is never walked by any item (analysis `-OutDir`, cleanup plan folder).
 - Never edited: Docker Desktop `settings-store.json` and `.wslconfig`. The Docker data disk is never
   deleted, recreated or reset.
+- **The registry is never edited, except one value:** an approved `CleanMgr` run (admin only) writes
+  `StateFlags0651` (DWORD 2) under the approved handlers' keys of `VolumeCaches`, runs
+  `cleanmgr.exe /sagerun:0651` once, and in a `finally` block puts back the previous value or removes
+  the one it created, also when cleanmgr fails. It refuses to run when a handler that was not
+  approved already has `StateFlags0651`. Handler names come from the catalog, never from `plan.json`.
+  Every write/restore is logged in `audit.csv` (`RegistrySet` / `RegistryRestore`). The cleanmgr
+  process is never killed (a 2-hour timeout reports and leaves it). `-DryRun` prints
+  `would run: cleanmgr /sagerun:0651 (handlers: ...)` and writes nothing.
 - Docker: every command uses `--context desktop-linux`, refused unless that context is a local
   `npipe://`; `DOCKER_HOST`/`DOCKER_CONTEXT` are cleared. Remote contexts (ssh/tcp, production)
   are never touched. Running containers, their images, cluster containers and all volumes are
@@ -420,7 +481,8 @@ Give the paths of `audit.csv`, `report.md` and `result.json`.
 - Temp targets only touch files older than 24 h; Windows Update downloads older than 10 days; logs 30 days.
 - Native mechanisms only for Windows components: `Clear-RecycleBin`, `Delete-DeliveryOptimizationCache`,
   `DISM /Online /Cleanup-Image /StartComponentCleanup` (never `/ResetBase`), `Optimize-VHD` /
-  `diskpart compact vdisk` for virtual disks (compacted, never deleted).
+  `diskpart compact vdisk` for virtual disks (compacted, never deleted), and the Disk Cleanup handlers
+  `Windows Upgrade Log Files` / `Temporary Setup Files` through `cleanmgr.exe /sagerun`.
 - Every analysed item and every file action is written to `audit.csv`
   (`Timestamp,Phase,TargetId,Path,SizeBytes,Risk,Action,Result,Reason`).
 

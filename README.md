@@ -4,7 +4,7 @@ Claude Code plugin with one skill, `windows-disk-cleaner`: it safely analyzes an
 
 Nothing is deleted without this sequence: **survey, risk report, gain estimate, your explicit confirmation**. Every action is written to an audit log.
 
-Current version: **0.3.0**. See [CHANGELOG.md](CHANGELOG.md).
+Current version: **0.4.0**. See [CHANGELOG.md](CHANGELOG.md).
 
 ## What it cleans
 
@@ -13,6 +13,7 @@ Current version: **0.3.0**. See [CHANGELOG.md](CHANGELOG.md).
 - Browser and app caches (Chrome, Edge, Brave, Firefox, Teams, Discord, VS Code)
 - Developer caches: npm, npx, pip, yarn, NuGet, pnpm, Playwright browsers, Cypress, Gradle, and (through each tool's own command) uv, npm, Go build cache, Go module cache, pnpm store
 - Leftovers in your profile folder (`C:\Users\<you>`): orphaned `.claude.json` temp copies and old loose scratch files left by agents and scripts
+- Windows junk (no-impact rule, new items only): old Windows setup/update/debug logs, temp folders of Windows services, Remote Desktop cache, troubleshooter and disc-burn leftovers, Store app web cache/temp, and the native Disk Cleanup handlers `Windows Upgrade Log Files` and `Temporary Setup Files`
 - The skill's own old run logs
 - Custom folders you point to, including git repositories and worktrees (checked first: protection, symlinks, running programs, services, unsaved git work)
 - Docker Desktop: stopped containers, unused images and build cache (local `desktop-linux` context only), plus long-idle local k3d/kind clusters
@@ -255,7 +256,7 @@ pwsh -NoProfile -File .\tests\Run-Tests.ps1
 pwsh -NoProfile -File .\tests\Run-Tests.ps1 -PesterVersion 5.7.1   # pick a specific Pester
 ```
 
-`Run-Tests.ps1` exits with a non-zero code when a test fails. It runs on Pester 5 and 6 (106 tests in 0.3.0). The tests cover the protection layer (critical roots, ancestors, personal roots, allowlist, junctions, reserved names), profile-root matching and its keep-list, the read-only exclusion in estimates, git classification (dirty, unpushed on another branch, no remote, worktrees), the `.git` read-only handling and empty-folder removal confined to the approved folder, and native-tool discovery.
+`Run-Tests.ps1` exits with a non-zero code when a test fails. It runs on Pester 5 and 6 (243 tests in 0.4.0). The tests cover the protection layer (critical roots, ancestors, personal roots, allowlist, junctions, reserved names), profile-root matching and its keep-list, the read-only exclusion in estimates, git classification (dirty, unpushed on another branch, no remote, worktrees), the `.git` read-only handling and empty-folder removal confined to the approved folder, and native-tool discovery.
 
 ## Troubleshooting
 

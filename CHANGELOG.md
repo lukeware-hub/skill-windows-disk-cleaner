@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0
+
+Windows junk cleanup under a no-impact rule.
+
+- Fix: native tool output (`Invoke-NativeTool`) is always an array, so a single-line result (for example one cache path) is no longer treated as a string and split into characters.
+- No-impact rule for the new Windows items (`WIN-*`, `CM-*`): the skill never deletes anything that impacts Windows or an application (slower boot, lost sign-in or offline data, lost rollback/repair/diagnosis). Existing items keep their own warnings and confirmation flow.
+- New `Files` items: `WIN-SVCTEMP`, `WIN-LOGS`, `WIN-PANTHER`, `WIN-SETUPAPI`, `WIN-DEBUG`, `WIN-RDPCACHE`, `WIN-ELEVDIAG`, `WIN-BURN`, `WIN-STORETEMP` (Store app `AC\INetCache`, `AC\Temp`, `TempState`; system packages denylisted).
+- Pattern-restricted deletion allowlist: entries carry include/exclude patterns, minimum age and no-recurse, enforced by the per-file gate (also for custom paths). `Packages` stays a critical root.
+- New `CleanMgr` method: `CM-UPGLOGS` (`Windows Upgrade Log Files`) and `CM-SETUPTMP` (`Temporary Setup Files`) through `cleanmgr.exe /sagerun:0651`, one run for all approved items. The registry is written only at `StateFlags0651` under the approved handlers, always restored, refused when a foreign handler already has that flag; every change goes to `audit.csv` (`RegistrySet` / `RegistryRestore`). The gain is shown as `unknown (cleanmgr)` and measured by the free-space delta.
+- System-scope Windows junk items show as report-only rows ("Skipped: needs an elevated shell.") when the shell is not elevated.
+
 ## 0.3.0
 
 Learnings from a real cleanup session on Windows 11.

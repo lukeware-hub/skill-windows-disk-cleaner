@@ -95,9 +95,10 @@ package stays under the critical `Packages` root):
 - Catalog list (fixed): `CM-UPGLOGS` = handler `Windows Upgrade Log Files` (Safe),
   `CM-SETUPTMP` = handler `Temporary Setup Files` (Safe). Offered only when the handler key exists
   under `HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches`.
-- Size: measured where the folder is known (`$WINDOWS.~BT\Sources\Panther`, `$WINDOWS.~BT` logs,
-  `%SystemRoot%\Logs\MoSetup` overlap is excluded from `WIN-LOGS`); otherwise "gain unknown,
-  measured by the free-space delta" (same as `ComponentStore`).
+- Size: the estimate shows "gain unknown" (`unknown (cleanmgr)`), measured by the system-drive
+  free-space delta afterwards (same as `ComponentStore`). Decided during implementation: the known
+  folders (`$WINDOWS.~BT` logs, `Logs\MoSetup`, Panther) overlap `WIN-LOGS` / `WIN-PANTHER`, so
+  measuring them would count the same bytes twice.
 - Cleanup (admin only): writes `StateFlags<NNNN>` (DWORD 2) only under the approved handlers' keys
   with a fixed skill-owned slot, runs `cleanmgr.exe /sagerun:<NNNN>` once for all approved `CM-*`
   items, waits (never killed; a long timeout reports and leaves it), then in a `finally` block
