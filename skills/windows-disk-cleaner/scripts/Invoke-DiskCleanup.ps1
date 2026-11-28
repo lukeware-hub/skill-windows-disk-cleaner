@@ -248,33 +248,20 @@ foreach ($item in $selected) {
             # The root passed the protection check above, which also refuses any root that contains a
             # protected or personal folder, so everything below it shares that verdict. Each top-level
             # entry becomes one work unit and units run in parallel.
-            $recurse = if ($rootOnly) { $false } else { -not $item.NoRecurse }
+            # An allowlist restriction (e.g. C:\Windows\INF: rotated setupapi logs only) is recomputed here
+            # from the approved root, never read from plan.json, and tightens the item values.
+            $noRec = if ($rootOnly) { $true } else { [bool]$item.NoRecurse }
             $include = if ($catalog) { [string[]]$catalog.Include } else { [string[]]$item.Include }
             $minAge = if ($catalog) { [double]$catalog.MinAgeHours } else { [double]$item.MinAgeHours }
             $exclude = if ($catalog) { @(@($catalog.Exclude) + @(Get-ProfileRootKeepList) | Where-Object { $_ }) } else { @($item.Exclude | Where-Object { $_ }) }
-            $ctx = @{
-                RootPrefix       = if ($isLeaf) { (Split-Path -Parent $root) + '\' } else { "$root\" }
-                Cutoff           = (Get-Date).AddHours(-$minAge)
-                MinAgeHours      = $minAge
-                Include          = $include
-                Exclude          = [string[]]$exclude
-                SkipHiddenSystem = $rootOnly
-                ExcludeDirs      = [string[]]@(@($item.ExcludeDirs) + $runDir | Where-Object { $_ } | ForEach-Object { ConvertTo-NormalPath $_ })
-                GitDirPrefix     = $gitPrefix
-                DryRun           = [bool]$DryRun
-                RemoveEmpty      = -not $DryRun -and -not $isLeaf -and $recurse -and (@($include) -join '') -eq '*'
-                Phase            = $mode; Id = [string]$item.Id; Risk = $item.Risk
-                UnsafeName       = $script:UnsafeNamePattern
-            }
-            $units = [System.Collections.Generic.List[object]]::new()
-            if ($isLeaf) {
-                $units.Add(@{ Path = $root; IsFile = $true })
-            } else {
-                $units.Add(@{ Path = $root; IsRoot = $true })   # files directly in the root
-                if ($recurse) {
-                    foreach ($d in [IO.DirectoryInfo]::new($root).EnumerateDirectories()) { $units.Add(@{ Path = $d.FullName }) }
-                }
-            }
+            $restriction = if ($rootOnly) { $null } else { $prot.Restriction }
+            $work = New-FilesWorkCtx -Root $root -Include $include -Exclude ([string[]]$exclude) -MinAgeHours $minAge -NoRecurse $noRec `
+                -Restriction $restriction `
+                -ExcludeDirs ([string[]]@(@($item.ExcludeDirs) + $runDir | Where-Object { $_ } | ForEach-Object { ConvertTo-NormalPath $_ })) `
+                -GitDirPrefix ([string[]]$gitPrefix) -DryRun ([bool]$DryRun) -SkipHiddenSystem $rootOnly `
+                -Phase $mode -Id ([string]$item.Id) -Risk ([string]$item.Risk)
+            $ctx = $work.Ctx
+            $units = $work.Units
             Write-Host ("  {0} work units, {1} parallel workers" -f $units.Count, $ThrottleLimit)
 
             $handle = {
@@ -301,8 +288,10 @@ foreach ($item in $selected) {
 
             # Custom items: folders left empty inside the approved root go too (the root itself as well,
             # unless it is a user data root such as Downloads). Never through symlinks/junctions.
-            if ($isCustom -and -not $isLeaf -and -not $DryRun) {
-                $canRoot = -not (Test-IsPersonalRoot $root) -and (Get-PathProtection $root).Level -ne 'Critical'
+            # Not when only some file names may go (allowlist restriction) or recursion is off, and the
+            # root of an allowlisted system location (e.g. C:\Windows\Temp, an app TempState) always stays.
+            if ($isCustom -and $ctx.RemoveEmpty) {
+                $canRoot = -not $restriction -and -not (Test-IsPersonalRoot $root) -and (Get-PathProtection $root).Level -ne 'Critical'
                 foreach ($e in Remove-EmptyDirectories -Root $root -IncludeRoot:$canRoot) {
                     Write-AuditLog -Writer $audit -Phase $mode -TargetId $item.Id -Path $e.Path -SizeBytes 0 -Risk $item.Risk `
                         -Action 'RemoveEmptyDir' -Result $e.Result -Reason $e.Reason

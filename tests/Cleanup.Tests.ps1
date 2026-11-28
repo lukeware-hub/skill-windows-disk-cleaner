@@ -188,3 +188,76 @@ Describe 'Remove-EmptyDirectories' {
         Test-Path -LiteralPath (Join-Path $outside 'empty-inside') | Should -BeTrue
     }
 }
+
+Describe 'Allowlist restriction in the per-file gate' {
+    BeforeAll {
+        $root = New-TestRoot
+        New-TestFile -Path (Join-Path $root 'setupapi.dev.log') -AgeHours (24 * 40) | Out-Null
+        New-TestFile -Path (Join-Path $root 'setupapi.dev.20250101_000000.log') -AgeHours (24 * 40) | Out-Null
+        New-TestFile -Path (Join-Path $root 'other.txt') -AgeHours (24 * 40) | Out-Null
+        $ctx = New-Ctx $root
+        $ctx.Include = @('*'); $ctx.RequireInclude = [string[]]@('setupapi.*.log'); $ctx.Exclude = [string[]]@('setupapi.dev.log')
+        $null = Invoke-AllUnits $root $ctx
+    }
+    AfterAll { Remove-TestRoot $root }
+
+    It 'deletes only files that match RequireInclude and no Exclude' {
+        Test-Path -LiteralPath (Join-Path $root 'setupapi.dev.20250101_000000.log') | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $root 'setupapi.dev.log') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $root 'other.txt') | Should -BeTrue
+    }
+}
+
+Describe 'Custom item under a restricted allowlist entry (cleanup ctx)' {
+    # Same flow as the cleanup 'Files' branch for a custom path such as C:\Windows\INF: the plan item
+    # asks for everything (Include '*', no age, recursion), the restriction comes from the allowlist.
+    BeforeAll {
+        $root = New-TestRoot
+        foreach ($n in 'setupapi.dev.log', 'setupapi.app.log', 'setupapi.dev.20250101_000000.log',
+                       'setupapi.app.20240101_000000.log', 'driver.inf', 'other.txt') {
+            New-TestFile -Path (Join-Path $root $n) -AgeHours (24 * 40) | Out-Null
+        }
+        New-TestFile -Path (Join-Path $root 'setupapi.dev.20991231_000000.log') -AgeHours 1 | Out-Null
+        New-TestFile -Path (Join-Path $root 'sub\setupapi.dev.20230101_000000.log') -AgeHours (24 * 40) | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $root 'emptydir') | Out-Null
+        $restriction = New-AllowEntry -Path $root -Include @('setupapi.*.log') `
+            -Exclude @('setupapi.dev.log', 'setupapi.app.log', 'setupapi.setup.log', 'setupapi.offline.log') `
+            -MinAgeHours 720 -NoRecurse $true
+        $w = New-FilesWorkCtx -Root $root -Include @('*') -Exclude @() -MinAgeHours 0 -NoRecurse $false `
+            -Restriction $restriction -Phase 'Test' -Id '1' -Risk 'Attention'
+        $results = @(foreach ($u in $w.Units) { Invoke-UnitWork -Unit $u -Ctx $w.Ctx })
+    }
+    AfterAll { Remove-TestRoot $root }
+
+    It 'builds a restricted ctx' {
+        $w.Ctx.RequireInclude | Should -Be @('setupapi.*.log')
+        $w.Ctx.RequireInclude.GetType().Name | Should -Be 'String[]'
+        $w.Ctx.MinAgeHours | Should -Be 720
+        $w.Ctx.RemoveEmpty | Should -BeFalse
+        $w.Units.Count | Should -Be 1
+    }
+    It 'deletes only old rotated setupapi logs at the top level' {
+        Test-Path -LiteralPath (Join-Path $root 'setupapi.dev.20250101_000000.log') | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $root 'setupapi.app.20240101_000000.log') | Should -BeFalse
+        ($results | Measure-Object Deleted -Sum).Sum | Should -Be 2
+    }
+    It 'keeps <N>' -ForEach @(
+        @{ N = 'setupapi.dev.log' }; @{ N = 'setupapi.app.log' }; @{ N = 'driver.inf' }; @{ N = 'other.txt' }
+        @{ N = 'setupapi.dev.20991231_000000.log' }; @{ N = 'sub\setupapi.dev.20230101_000000.log' }; @{ N = 'emptydir' }
+    ) { Test-Path -LiteralPath (Join-Path $root $N) | Should -BeTrue }
+}
+
+Describe 'New-FilesWorkCtx without a restriction' {
+    BeforeAll { $root = New-TestRoot; New-TestFile -Path (Join-Path $root 'd\a.tmp') | Out-Null }
+    AfterAll { Remove-TestRoot $root }
+    It 'keeps the item values, recursion and empty-folder removal' {
+        $w = New-FilesWorkCtx -Root $root -Include @('*') -Exclude @('x') -MinAgeHours 2 -NoRecurse $false -Restriction $null
+        @($w.Ctx.RequireInclude).Count | Should -Be 0
+        $w.Ctx.MinAgeHours | Should -Be 2
+        $w.Ctx.RemoveEmpty | Should -BeTrue
+        $w.Units.Count | Should -Be 2
+    }
+    It 'never removes empty folders in dry-run' {
+        (New-FilesWorkCtx -Root $root -Include @('*') -Restriction $null -DryRun $true).Ctx.RemoveEmpty | Should -BeFalse
+    }
+}

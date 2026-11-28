@@ -69,7 +69,7 @@ function Add-PlanItem {
     param([hashtable]$Data)
     # Fields every item carries (cleanup and report rely on them).
     $defaults = @{ GitRisk = 'None'; GitKind = ''; GitParent = ''; GitState = ''; IndividualApproval = $false; RootFilesOnly = $false
-                   Exclude = @(); ExcludeDirs = @(); FileList = @() }
+                   Exclude = @(); RequireInclude = @(); ExcludeDirs = @(); FileList = @() }
     foreach ($k in $defaults.Keys) { if (-not $Data.ContainsKey($k)) { $Data[$k] = $defaults[$k] } }
     $Data.Id = $script:nextId
     $script:nextId++
@@ -175,12 +175,21 @@ if (-not $SkipBuiltIn) {
                             -Action 'Classify' -Result 'Superseded' -Reason "Covered by the native clean command item for $($cov[0])"
                         $skipItem = $true; break
                     }
+                    # Allowlist restriction (e.g. C:\Windows\INF: rotated setupapi logs only) tightens the item.
+                    $require = @()
+                    if (-not $rootOnly -and $prot.Restriction) {
+                        $mr = Merge-AllowRestriction -Include $include -Exclude $exclude -MinAgeHours $minAge -NoRecurse $noRec -Restriction $prot.Restriction
+                        $include = $mr.Include; $require = $mr.RequireInclude; $exclude = $mr.Exclude
+                        $minAge = $mr.MinAgeHours; $noRec = $mr.NoRecurse
+                        $base.Include = $include; $base.MinAgeHours = $minAge; $base.NoRecurse = $noRec
+                    }
                     $insight = [bool]($t.ContainsKey('Insight') -and $t.Insight)
-                    $m = Measure-Target -Path $path -Include $include -Exclude $exclude -MinAgeHours $minAge -NoRecurse $noRec `
+                    $m = Measure-Target -Path $path -Include $include -RequireInclude $require -Exclude $exclude -MinAgeHours $minAge -NoRecurse $noRec `
                         -ExcludeDirs @($OutDir) -SkipHiddenSystem:$rootOnly -Insight:$insight -ListFiles $(if ($rootOnly) { 30 } else { 0 })
                     $base.SizeBytes = $m.Bytes; $base.Files = $m.Files; $base.Skipped = $m.Skipped; $base.SkipSummary = $m.SkipSummary
                     if ($m.Files -eq 0) { $skipItem = $true; break }
                     $base.AllowPersonal = $allowPers; $base.RootFilesOnly = $rootOnly; $base.Exclude = $exclude
+                    $base.RequireInclude = [string[]]@($require)
                     $base.ExcludeDirs = @($OutDir)
                     $base.IndividualApproval = [bool]($t.ContainsKey('IndividualApproval') -and $t.IndividualApproval)
                     if ($insight) {
@@ -447,7 +456,20 @@ foreach ($raw in $CustomPath) {
     $roAllowed = @(Get-GitDirPrefixes -Root $full -Summary $git | ForEach-Object { $_.TrimEnd('\') })
     if ($git -and $git.Note) { $notes.Add($git.Note) }
 
-    $m = Measure-Target -Path $full -Include @('*') -MinAgeHours 0 -NoRecurse $false -ReadOnlyAllowedUnder $roAllowed -ExcludeDirs @($OutDir)
+    # Allowlist restriction (e.g. C:\Windows\INF): measure and approve only what the cleanup may delete there.
+    $mr = Merge-AllowRestriction -Include @('*') -Exclude @() -MinAgeHours 0 -NoRecurse $false -Restriction $prot.Restriction
+    $base.Include = $mr.Include; $base.RequireInclude = $mr.RequireInclude; $base.Exclude = $mr.Exclude
+    $base.MinAgeHours = $mr.MinAgeHours; $base.NoRecurse = $mr.NoRecurse
+    if ($prot.Restriction) {
+        $rule = "Allowlisted system location: only files matching $(@($prot.Restriction.Include) -join ', ')"
+        if ($mr.Exclude.Count) { $rule += " except $($mr.Exclude -join ', ')" }
+        if ($mr.MinAgeHours -gt 0) { $rule += ", older than $($mr.MinAgeHours) h" }
+        if ($mr.NoRecurse) { $rule += ', top level only' }
+        $notes.Add("$rule.")
+    }
+
+    $m = Measure-Target -Path $full -Include $mr.Include -RequireInclude $mr.RequireInclude -Exclude $mr.Exclude -MinAgeHours $mr.MinAgeHours `
+        -NoRecurse $mr.NoRecurse -ReadOnlyAllowedUnder $roAllowed -ExcludeDirs @($OutDir)
     $base.SizeBytes = $m.Bytes; $base.Files = $m.Files; $base.Skipped = $m.Skipped; $base.SkipSummary = $m.SkipSummary
     $base.ExcludeDirs = @($OutDir)
     $base.IndividualApproval = $true
@@ -458,7 +480,7 @@ foreach ($raw in $CustomPath) {
         $base.GitState = $git.State
     }
 
-    $files = @(Get-TargetFiles -Path $full)
+    $files = @(Get-TargetFiles -Path $full -Include $mr.Include -RequireInclude $mr.RequireInclude -Exclude $mr.Exclude -MinAgeHours $mr.MinAgeHours -NoRecurse:$mr.NoRecurse)
     $byExt = $files | Group-Object { [IO.Path]::GetExtension($_.Path).ToLowerInvariant() } |
         Sort-Object { ($_.Group | Measure-Object Size -Sum).Sum } -Descending
     $top = $byExt | Select-Object -First 6 | ForEach-Object {
