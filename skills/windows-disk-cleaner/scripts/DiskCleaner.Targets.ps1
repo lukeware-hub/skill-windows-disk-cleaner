@@ -10,7 +10,7 @@
 #   Include     file-name wildcards to delete (default '*')
 #   MinAgeHours only files older than this are touched (protects running installers / apps)
 #   Risk        Safe | Attention   (Critical items are never in the catalog)
-#   Method      Files | RecycleBin | DeliveryOptimization | ComponentStore | NativeCommand | ReportOnly
+#   Method      Files | RecycleBin | DeliveryOptimization | ComponentStore | NativeCommand | CleanMgr | ReportOnly
 #   Note        why it is safe / what to watch
 #   Insight     (Files) add the top sub-folders and the files newer than the cutoff to the note
 #   AllowPersonal (Files) the folder lives under a profile root (e.g. {U}\.gradle\caches). Allowed only
@@ -24,6 +24,8 @@
 #   Tool / PathArgs / CleanArgs / MeasureSub   (NativeCommand) CLI on PATH, arguments that print its
 #               cache folder (read-only), arguments that clean it, and the sub-folder the clean command
 #               really empties (default: the whole folder)
+#   Handler     (CleanMgr) Disk Cleanup handler key under VolumeCaches (DiskCleaner.CleanMgr.psm1). The
+#               cleanup takes it from this catalog by Key, never from plan.json.
 #
 # Admission test for every WIN-* / CM-* item (no-impact rule): the skill must never delete anything
 # that impacts Windows or any application. "Impact" means any change a person or program could notice
@@ -181,6 +183,13 @@ $DiskCleanerTargets = @(
         @{ Key='WIN-STORETEMP'; Scope='User'; Category='Store apps'; Path="{U}\AppData\Local\Packages\*\$sub"; MinAgeHours=24; Risk='Attention'
            Note='Store app web cache and temp (Windows may delete TempState itself). The app re-downloads web content; nothing it needs to run or sign in lives here. Close the app for full effect.' }
     }
+
+    # Native Disk Cleanup handlers (cleanmgr /sagerun), offered only when the handler key exists. All
+    # approved CM-* items run together in one cleanmgr run; see DiskCleaner.CleanMgr.psm1.
+    @{ Key='CM-UPGLOGS'; Scope='System'; Category='Windows Update'; Path=''; Method='CleanMgr'; Handler='Windows Upgrade Log Files'; Risk='Safe'
+       Note='Windows upgrade log files, removed by the native Disk Cleanup handler "Windows Upgrade Log Files".' }
+    @{ Key='CM-SETUPTMP'; Scope='System'; Category='Windows temp'; Path=''; Method='CleanMgr'; Handler='Temporary Setup Files'; Risk='Safe'
+       Note='Files left by finished setup programs, removed by the native Disk Cleanup handler "Temporary Setup Files".' }
 
     # This skill's own run folders. The current run is never touched.
     @{ Key='SELF-RUNS'; Scope='Current'; Category='Disk cleaner logs'; Path="$env:LOCALAPPDATA\WindowsDiskCleaner\runs"; MinAgeHours=168; Risk='Safe'

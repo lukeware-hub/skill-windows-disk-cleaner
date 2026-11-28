@@ -52,6 +52,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'DiskCleaner.Common.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'DiskCleaner.Containers.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'DiskCleaner.CleanMgr.psm1') -Force
 . (Join-Path $PSScriptRoot 'DiskCleaner.Targets.ps1')
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
@@ -132,6 +133,9 @@ if (-not $SkipBuiltIn) {
                     $paths += $found
                 } elseif (Test-Path -LiteralPath $raw) { $paths += $raw }
             }
+        } elseif ($method -eq 'CleanMgr') {
+            # Offered only when the Disk Cleanup handler key exists (read-only check).
+            if (Test-CleanMgrHandler -Handler $t.Handler) { $paths += "cleanmgr:$($t.Handler)" }
         } elseif ($method -eq 'DeliveryOptimization') {
             $paths += 'DeliveryOptimization'
         } elseif ($method -eq 'RecycleBin') {
@@ -261,6 +265,16 @@ if (-not $SkipBuiltIn) {
                         if ($rec -eq 'No') { $base.Method = 'ReportOnly' }
                     } else {
                         $base.Note = "$($t.Note) Size not measured (run with -AnalyzeComponentStore)."
+                    }
+                }
+                'CleanMgr' {
+                    # cleanmgr does not report what it would free; the cleanup measures the free-space delta.
+                    $base.SizeBytes = [int64]0
+                    $base.Handler = $t.Handler
+                    $base.Note = "$($t.Note) Runs cleanmgr /sagerun:$(Get-CleanMgrSlot); gain unknown, measured by the free-space delta."
+                    if (-not $isAdmin) {
+                        $base.Method = 'ReportOnly'; $base.Risk = 'Attention'
+                        $base.Note = "$($t.Note) Skipped: needs an elevated shell."
                     }
                 }
                 'ReportOnly' {

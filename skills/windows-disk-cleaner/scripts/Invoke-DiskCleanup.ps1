@@ -26,7 +26,8 @@
       * Aborts the whole run on unexpected behaviour (a path escaping its root, or
         more than -MaxUnexpectedErrors unknown errors).
       * Windows components only through native tools (Clear-RecycleBin,
-        Delete-DeliveryOptimizationCache, DISM /StartComponentCleanup).
+        Delete-DeliveryOptimizationCache, DISM /StartComponentCleanup, cleanmgr /sagerun with the
+        Disk Cleanup handlers from the catalog; its StateFlags values are restored afterwards).
 
     Without -Confirmed (and without -DryRun) it only prints the pre-execution
     estimate (items + expected gain) and exits without changing anything.
@@ -50,6 +51,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'DiskCleaner.Common.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'DiskCleaner.Containers.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'DiskCleaner.CleanMgr.psm1') -Force
 . (Join-Path $PSScriptRoot 'DiskCleaner.Targets.ps1')   # catalog: native commands and root-file patterns come from here
 $script:UnsafeNamePattern = Get-UnsafeNamePattern
 # The deletion work unit lives in DiskCleaner.Common.psm1 (Invoke-UnitWork / Get-UnitWorkText) so it
@@ -61,9 +63,9 @@ $audit = New-AuditLog -Path (Join-Path $runDir 'audit.csv')
 $mode = if ($DryRun) { 'DryRun' } else { 'Execute' }
 $isAdmin = Test-IsAdmin
 
-# Run order: plain Windows items first, then cluster deletion, containers, images, build cache,
-# inside-WSL cleanup, and virtual disk compaction last (it needs everything else finished).
-$order = @{ ClusterDelete = 10; StoppedContainers = 20; UnusedImages = 30; BuildCache = 40; WslClean = 50; VhdCompact = 90 }
+# Run order: plain Windows items first, then the native Disk Cleanup run (CleanMgr), then cluster
+# deletion, containers, images, build cache, inside-WSL cleanup, and virtual disk compaction last (it needs everything else finished).
+$order = @{ CleanMgr = 5; ClusterDelete = 10; StoppedContainers = 20; UnusedImages = 30; BuildCache = 40; WslClean = 50; VhdCompact = 90 }
 function Get-RunOrder($i) {
     if ($i.Method -eq 'DockerPrune') { return $order[[string]$i.Action] }
     if ($i.Method -eq 'VhdCompact' -and $i.Distro -eq 'docker-desktop') { return 89 }   # Docker trims need the engine up
@@ -84,9 +86,14 @@ $refused = @($selected | Where-Object { $_.Risk -eq 'Critical' -or $_.Method -eq
 $expected = ($runnable | Measure-Object SizeBytes -Sum).Sum
 Write-Host '=== Pre-execution estimate ===' -ForegroundColor Yellow
 foreach ($i in $runnable) {
-    $size = if ($i.Method -eq 'ComponentStore') { 'unknown (DISM)' } else { Format-Bytes $i.SizeBytes }
+    $size = if ($i.Method -eq 'ComponentStore') { 'unknown (DISM)' } elseif ($i.Method -eq 'CleanMgr') { 'unknown (cleanmgr)' } else { Format-Bytes $i.SizeBytes }
     Write-Host ("  [{0}] {1,-9} {2,14}  {3} - {4}" -f $i.Id, $i.Risk, $size, $i.Category, $i.Path)
     if ($i.Method -eq 'NativeCommand') { Write-Host "        would run: $($i.Command)" }
+    if ($i.Method -eq 'CleanMgr') {
+        $h = @($DiskCleanerTargets | Where-Object { $_.Key -eq $i.Key -and $_.Method -eq 'CleanMgr' }) | Select-Object -First 1
+        $hName = if ($h) { $h.Handler } else { 'unknown item, will be refused' }
+        Write-Host "        Disk Cleanup handler '$hName' (one cleanmgr /sagerun:$(Get-CleanMgrSlot) run for all CM items; StateFlags written, then restored)"
+    }
     if ($i.GitRisk -eq 'Loss') {
         Write-Host "        WARNING: git work will be lost here. Approve this Id on its own, naming the folder and the loss." -ForegroundColor Red
         Write-Host "        $(($i.Note -split '(?<=\.) ')[0])" -ForegroundColor Red
@@ -126,6 +133,7 @@ if (-not $Confirmed -and -not $DryRun) {
 
 $diskBefore = @{}; Get-FixedDisks | ForEach-Object { $diskBefore[$_.Drive] = $_.FreeBytes }
 $script:unexpected = 0
+$script:cleanMgrRun = $null   # all approved CleanMgr items share one cleanmgr run
 $results = [System.Collections.Generic.List[object]]::new()
 
 # Docker / WSL state before anything runs, so "in use" means in use by the user, not by us.
@@ -338,6 +346,28 @@ foreach ($item in $selected) {
                 $r.Detail = "$($n.Command): exit $($o.Code). $tail Size $(Format-Bytes $n.SizeBytes) -> $(Format-Bytes $after)."
             }
             Write-ItemAudit $item $r "NativeCommand: $(if ($n) { $n.Command } else { $item.Command })"
+        }
+        'CleanMgr' {
+            # Handler names come from the catalog by Key, never from plan.json.
+            $t = @($DiskCleanerTargets | Where-Object { $_.Key -eq $item.Key -and $_.Method -eq 'CleanMgr' }) | Select-Object -First 1
+            if (-not $t) {
+                $r.Status = 'Refused'; $r.Detail = "Unknown Disk Cleanup item $($item.Key)"
+            } elseif ($script:cleanMgrRun) {
+                # Already ran together with the first CleanMgr item; the gain is counted there.
+                $r.Status = $script:cleanMgrRun.Result.Status
+                $r.Detail = "ran together with item $($script:cleanMgrRun.FirstId): $($script:cleanMgrRun.Result.Detail)"
+            } else {
+                $cm = @($selected | Where-Object { $_.Method -eq 'CleanMgr' -and $_.Risk -ne 'Critical' } | ForEach-Object {
+                        $ci = $_
+                        $ct = @($DiskCleanerTargets | Where-Object { $_.Key -eq $ci.Key -and $_.Method -eq 'CleanMgr' }) | Select-Object -First 1
+                        if ($ct) { [pscustomobject]@{ Id = [string]$ci.Id; Handler = [string]$ct.Handler } }
+                    })
+                $o = Invoke-CleanMgrRun -Handlers ([string[]]@($cm | ForEach-Object Handler)) -DryRun:$DryRun -Audit $audit -Phase $mode `
+                    -Ids ([string[]]@($cm | ForEach-Object Id))
+                $script:cleanMgrRun = [pscustomobject]@{ FirstId = $item.Id; Result = $o }
+                $r.Status = $o.Status; $r.Detail = $o.Detail; $r.FreedBytes = [int64]$o.FreedBytes
+            }
+            Write-ItemAudit $item $r 'CleanMgr'
         }
         'RecycleBin' {
             $letter = $item.Path.Substring(0, 1)
