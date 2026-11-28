@@ -261,3 +261,57 @@ Describe 'New-FilesWorkCtx without a restriction' {
         (New-FilesWorkCtx -Root $root -Include @('*') -Restriction $null -DryRun $true).Ctx.RemoveEmpty | Should -BeFalse
     }
 }
+
+Describe 'Restriction wiring through the analysis and cleanup scripts (custom path)' {
+    # Both scripts run in-process against a fake INF-like folder. Their 'Import-Module -Force' calls are
+    # mocked so they keep using the module already loaded here, whose allowlist is mocked to hold one
+    # INF-like entry for the fake folder. Everything else (Get-PathProtection, the merge, measurement,
+    # the work units) is the real code, so dropping the restriction in either script fails this test.
+    BeforeAll {
+        $base = New-TestRoot
+        $inf = Join-Path $base 'Windows\INF'
+        foreach ($n in 'setupapi.dev.log', 'setupapi.dev.20250101_000000.log', 'driver.inf', 'other.txt') {
+            New-TestFile -Path (Join-Path $inf $n) -Size 100 -AgeHours (24 * 40) | Out-Null
+        }
+        New-TestFile -Path (Join-Path $inf 'setupapi.dev.20991231_000000.log') -Size 100 -AgeHours 1 | Out-Null
+        New-TestFile -Path (Join-Path $inf 'en-US\setupapi.dev.20230101_000000.log') -Size 100 -AgeHours (24 * 40) | Out-Null
+        $run = Join-Path $base 'run'
+        New-Item -ItemType Directory -Path $run | Out-Null
+
+        Import-Module (Join-Path $ScriptsDir 'DiskCleaner.Containers.psm1') -Force
+        Mock -ModuleName DiskCleaner.Common Get-DeletionAllowlist {
+            @(New-AllowEntry -Path $inf -Include @('setupapi.*.log') `
+                -Exclude @('setupapi.dev.log', 'setupapi.app.log', 'setupapi.setup.log', 'setupapi.offline.log') `
+                -MinAgeHours 720 -NoRecurse $true)
+        }.GetNewClosure()
+        Mock Import-Module { }
+        Reset-ProtectionCache
+
+        $null = & (Join-Path $ScriptsDir 'Invoke-DiskAnalysis.ps1') -SkipBuiltIn -CustomPath $inf -OutDir $run *>&1
+        $planPath = Join-Path $run 'plan.json'
+        $item = @((Get-Content -LiteralPath $planPath -Raw | ConvertFrom-Json).Items)[0]
+        $null = & (Join-Path $ScriptsDir 'Invoke-DiskCleanup.ps1') -PlanPath $planPath -Approve $item.Id -Confirmed *>&1
+    }
+    AfterAll {
+        Reset-ProtectionCache
+        Remove-TestRoot $base
+    }
+
+    It 'analysis stores and measures only what the restriction allows' {
+        $item.Method | Should -Be 'Files'
+        @($item.RequireInclude) | Should -Be @('setupapi.*.log')
+        $item.Exclude | Should -Contain 'setupapi.dev.log'
+        $item.MinAgeHours | Should -Be 720
+        $item.NoRecurse | Should -BeTrue
+        $item.Files | Should -Be 1
+        $item.SizeBytes | Should -Be 100
+    }
+    It 'cleanup deletes only the old rotated setupapi log' {
+        Test-Path -LiteralPath (Join-Path $inf 'setupapi.dev.20250101_000000.log') | Should -BeFalse
+    }
+    It 'cleanup keeps <N>' -ForEach @(
+        @{ N = 'setupapi.dev.log' }; @{ N = 'driver.inf' }; @{ N = 'other.txt' }
+        @{ N = 'setupapi.dev.20991231_000000.log' }; @{ N = 'en-US\setupapi.dev.20230101_000000.log' }
+    ) { Test-Path -LiteralPath (Join-Path $inf $N) | Should -BeTrue }
+    It 'cleanup keeps the approved root' { Test-Path -LiteralPath $inf | Should -BeTrue }
+}
