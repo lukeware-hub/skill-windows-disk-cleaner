@@ -6,7 +6,10 @@
 .DESCRIPTION
     Single gatekeeper for every path the skill touches: protection lists, reparse-point
     checks, reserved-name checks and the audit log. Nothing in here bypasses ACLs,
-    takes ownership, clears attributes or kills processes.
+    takes ownership or kills processes. Attributes are never changed, with one narrow
+    exception in the deletion work unit: a ReadOnly (not System) file under the '.git'
+    folder of an approved custom git repo root gets ReadOnly cleared right before it is
+    deleted, and that is logged as 'ClearReadOnly'.
 #>
 
 Set-StrictMode -Version Latest
@@ -200,29 +203,93 @@ function Get-PathProtection {
     return @{ Level = 'None'; Reason = '' }
 }
 
+function Reset-ProtectionCache {
+    # Drops the cached protection lists (tests and long sessions where profiles change).
+    $script:Cache = $null
+}
+
+function Test-IsPersonalRoot {
+    # True when $Path IS a user data root (profile folder, Desktop, Documents, ...), not just inside one.
+    param([Parameter(Mandatory)][string]$Path)
+    $p = ConvertTo-NormalPath $Path
+    foreach ($u in Get-PersonalRoots) {
+        if ((ConvertTo-NormalPath $u).Equals($p, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
+}
+
+# --------------------------------------------------------- profile root files
+# The profile root (C:\Users\<u>) is a personal root and contains protected folders, so
+# Get-PathProtection blocks every Files target there. Two built-in targets may still clean
+# loose files directly in it, and only through this narrow gate: the target must be the exact
+# root of a real profile, must not recurse, and every file name goes through the keep-list.
+
+function Get-ProfileRootKeepList {
+    # File names at the profile root that are never matched, whatever the target's patterns say.
+    return @('.claude.json', '.claude.json.backup', '.gitconfig', '.gitconfig.*', '.npmrc', '.wslconfig',
+             '.bash_history', '.python_history', '.node_repl_history', '.lesshst', '.viminfo',
+             '.git-for-windows-updater', 'skills-lock.json', 'AGENTS.md', 'CLAUDE.md', '*.md', '*.patch',
+             '*.diff', 'NTUSER*', 'ntuser*', 'desktop.ini')
+}
+
+function Test-ProfileRootKeep {
+    param([Parameter(Mandatory)][string]$Name)
+    foreach ($pat in Get-ProfileRootKeepList) { if ($Name -like $pat) { return $true } }
+    return $false
+}
+
+function Test-ProfileRootFilesTarget {
+    # True only for the exact root folder of a real user profile, walked without recursion.
+    param([Parameter(Mandatory)][string]$Path, [bool]$NoRecurse)
+    if (-not $NoRecurse) { return $false }
+    $p = ConvertTo-NormalPath $Path
+    foreach ($u in Get-UserProfiles) {
+        if ((ConvertTo-NormalPath $u.FullName).Equals($p, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+    }
+    return $false
+}
+
 # ------------------------------------------------------------ safe enumeration
 
 function Get-SafeFiles {
     <#
     Walks $Root without ever following symlinks/junctions.
     Emits PSCustomObject { Path; Size; LastWrite; Attributes } for files that match
-    $Include (wildcards on file name) and are older than $MinAgeHours.
-    Skipped items are reported through the $Skipped list (path + reason).
+    $Include (wildcards on file name), match no $Exclude pattern and are older than $MinAgeHours.
+    Skipped items are reported through the $Skipped list (path + reason + size).
+      -SkipAttributeProtected  skip ReadOnly/System files exactly like the cleanup does, so an
+                               estimate never counts what the cleanup will not delete.
+      -ReadOnlyAllowedUnder    folder whose ReadOnly (not System) files still count, because the
+                               cleanup may clear ReadOnly there (the .git folder of an approved repo).
+      -SkipHiddenSystem        silently ignore files that are both Hidden and System.
+      -ExcludeDirs             folders that are never walked (e.g. the current run's folder).
     #>
     param(
         [Parameter(Mandatory)][string]$Root,
         [string[]]$Include = @('*'),
+        [string[]]$Exclude = @(),
         [double]$MinAgeHours = 0,
         [switch]$NoRecurse,
+        [switch]$SkipAttributeProtected,
+        [string]$ReadOnlyAllowedUnder,
+        [switch]$SkipHiddenSystem,
+        [string[]]$ExcludeDirs = @(),
         [System.Collections.Generic.List[object]]$Skipped
     )
     $cutoff = (Get-Date).AddHours(-$MinAgeHours)
+    $ic = [StringComparison]::OrdinalIgnoreCase
+    $roSys = [IO.FileAttributes]::ReadOnly -bor [IO.FileAttributes]::System
+    $hidSys = [IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::System
+    $roPrefix = if ($ReadOnlyAllowedUnder) { (ConvertTo-NormalPath $ReadOnlyAllowedUnder) + '\' } else { $null }
+    $exDirs = @($ExcludeDirs | Where-Object { $_ } | ForEach-Object { ConvertTo-NormalPath $_ })
+    $exclude = @($Exclude | Where-Object { $_ })
     $rootInfo = [System.IO.DirectoryInfo]::new($Root)
     if (-not $rootInfo.Exists) { return }
     if ($rootInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-        if ($null -ne $Skipped) { $Skipped.Add([pscustomobject]@{ Path = $Root; Reason = 'Root is a symlink/junction' }) }
+        if ($null -ne $Skipped) { $Skipped.Add([pscustomobject]@{ Path = $Root; Reason = 'Root is a symlink/junction'; Size = [int64]0 }) }
         return
     }
+    if ($exDirs -contains $rootInfo.FullName.TrimEnd('\')) { return }
     $stack = [System.Collections.Generic.Stack[System.IO.DirectoryInfo]]::new()
     $stack.Push($rootInfo)
     while ($stack.Count -gt 0) {
@@ -231,23 +298,40 @@ function Get-SafeFiles {
             $entries = $dir.EnumerateFileSystemInfos('*', [System.IO.SearchOption]::TopDirectoryOnly)
             foreach ($e in $entries) {
                 if ($e.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                    if ($null -ne $Skipped) { $Skipped.Add([pscustomobject]@{ Path = $e.FullName; Reason = 'Symlink/junction not followed' }) }
+                    if ($null -ne $Skipped) { $Skipped.Add([pscustomobject]@{ Path = $e.FullName; Reason = 'Symlink/junction not followed'; Size = [int64]0 }) }
                     continue
                 }
                 if (Test-UnsafeFileName $e.Name) {
-                    if ($null -ne $Skipped) { $Skipped.Add([pscustomobject]@{ Path = $e.FullName; Reason = 'Reserved device name or trailing dot/space (not handled)' }) }
+                    if ($null -ne $Skipped) { $Skipped.Add([pscustomobject]@{ Path = $e.FullName; Reason = 'Reserved device name or trailing dot/space (not handled)'; Size = [int64]0 }) }
                     continue
                 }
                 if ($e -is [System.IO.DirectoryInfo]) {
-                    if (-not $NoRecurse) { $stack.Push($e) }
+                    if ($NoRecurse) { continue }
+                    if ($exDirs.Count -and $exDirs -contains $e.FullName) {
+                        if ($null -ne $Skipped) { $Skipped.Add([pscustomobject]@{ Path = $e.FullName; Reason = 'Excluded folder (current run)'; Size = [int64]0 }) }
+                        continue
+                    }
+                    $stack.Push($e)
                     continue
                 }
                 $match = $false
                 foreach ($pat in $Include) { if ($e.Name -like $pat) { $match = $true; break } }
                 if (-not $match) { continue }
+                $excluded = $false
+                foreach ($pat in $exclude) { if ($e.Name -like $pat) { $excluded = $true; break } }
+                if ($excluded) { continue }
+                if ($SkipHiddenSystem -and (($e.Attributes -band $hidSys) -eq $hidSys)) { continue }
                 if ($e.LastWriteTime -gt $cutoff) {
-                    if ($null -ne $Skipped) { $Skipped.Add([pscustomobject]@{ Path = $e.FullName; Reason = "Newer than $MinAgeHours h" }) }
+                    if ($null -ne $Skipped) { $Skipped.Add([pscustomobject]@{ Path = $e.FullName; Reason = "Newer than $MinAgeHours h"; Size = [int64]$e.Length }) }
                     continue
+                }
+                if ($SkipAttributeProtected -and ($e.Attributes -band $roSys)) {
+                    $allowed = $roPrefix -and -not ($e.Attributes -band [IO.FileAttributes]::System) -and
+                               $e.FullName.StartsWith($roPrefix, $ic)
+                    if (-not $allowed) {
+                        if ($null -ne $Skipped) { $Skipped.Add([pscustomobject]@{ Path = $e.FullName; Reason = 'Read-only/system attribute (not altered)'; Size = [int64]$e.Length }) }
+                        continue
+                    }
                 }
                 [pscustomobject]@{
                     Path       = $e.FullName
@@ -257,7 +341,7 @@ function Get-SafeFiles {
                 }
             }
         } catch {
-            if ($null -ne $Skipped) { $Skipped.Add([pscustomobject]@{ Path = $dir.FullName; Reason = "Not readable: $($_.Exception.GetType().Name)" }) }
+            if ($null -ne $Skipped) { $Skipped.Add([pscustomobject]@{ Path = $dir.FullName; Reason = "Not readable: $($_.Exception.GetType().Name)"; Size = [int64]0 }) }
         }
     }
 }
@@ -267,23 +351,34 @@ function Get-TargetFiles {
     param(
         [Parameter(Mandatory)][string]$Path,
         [string[]]$Include = @('*'),
+        [string[]]$Exclude = @(),
         [double]$MinAgeHours = 0,
         [switch]$NoRecurse,
+        [switch]$SkipAttributeProtected,
+        [string]$ReadOnlyAllowedUnder,
+        [switch]$SkipHiddenSystem,
+        [string[]]$ExcludeDirs = @(),
         [System.Collections.Generic.List[object]]$Skipped
     )
     if (Test-Path -LiteralPath $Path -PathType Leaf) {
         $f = [System.IO.FileInfo]::new($Path)
         if ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            if ($null -ne $Skipped) { $Skipped.Add([pscustomobject]@{ Path = $Path; Reason = 'Symlink not followed' }) }
+            if ($null -ne $Skipped) { $Skipped.Add([pscustomobject]@{ Path = $Path; Reason = 'Symlink not followed'; Size = [int64]0 }) }
             return
         }
         if ($f.LastWriteTime -gt (Get-Date).AddHours(-$MinAgeHours)) {
-            if ($null -ne $Skipped) { $Skipped.Add([pscustomobject]@{ Path = $Path; Reason = "Newer than $MinAgeHours h" }) }
+            if ($null -ne $Skipped) { $Skipped.Add([pscustomobject]@{ Path = $Path; Reason = "Newer than $MinAgeHours h"; Size = [int64]$f.Length }) }
+            return
+        }
+        if ($SkipAttributeProtected -and ($f.Attributes -band ([IO.FileAttributes]::ReadOnly -bor [IO.FileAttributes]::System))) {
+            if ($null -ne $Skipped) { $Skipped.Add([pscustomobject]@{ Path = $Path; Reason = 'Read-only/system attribute (not altered)'; Size = [int64]$f.Length }) }
             return
         }
         return [pscustomobject]@{ Path = $f.FullName; Size = [int64]$f.Length; LastWrite = $f.LastWriteTime; Attributes = $f.Attributes }
     }
-    Get-SafeFiles -Root $Path -Include $Include -MinAgeHours $MinAgeHours -NoRecurse:$NoRecurse -Skipped $Skipped
+    Get-SafeFiles -Root $Path -Include $Include -Exclude $Exclude -MinAgeHours $MinAgeHours -NoRecurse:$NoRecurse `
+        -SkipAttributeProtected:$SkipAttributeProtected -ReadOnlyAllowedUnder $ReadOnlyAllowedUnder `
+        -SkipHiddenSystem:$SkipHiddenSystem -ExcludeDirs $ExcludeDirs -Skipped $Skipped
 }
 
 function Measure-Tree {
@@ -292,6 +387,564 @@ function Measure-Tree {
     $sum = [int64]0; $count = 0
     foreach ($f in Get-SafeFiles -Root $Root) { $sum += $f.Size; $count++ }
     return [pscustomobject]@{ Bytes = $sum; Files = $count }
+}
+
+function Measure-FolderSize {
+    # Fast read-only size of a folder, for info-only reporting. Reparse points are skipped (never
+    # followed) and unreadable folders are ignored. Falls back to Measure-Tree on .NET Framework.
+    param([Parameter(Mandatory)][string]$Root)
+    if (-not ('System.IO.EnumerationOptions' -as [type])) { return Measure-Tree $Root }
+    $o = [System.IO.EnumerationOptions]::new()
+    $o.RecurseSubdirectories = $true
+    $o.IgnoreInaccessible = $true
+    $o.AttributesToSkip = [IO.FileAttributes]::ReparsePoint
+    $sum = [int64]0; $count = 0
+    try {
+        foreach ($f in [IO.DirectoryInfo]::new($Root).EnumerateFiles('*', $o)) { $sum += $f.Length; $count++ }
+    } catch { }
+    return [pscustomobject]@{ Bytes = $sum; Files = $count }
+}
+
+function Measure-Target {
+    <#
+    Read-only measurement of what the cleanup would delete for a Files item. Same filters and
+    the same ReadOnly/System rule as the deletion work unit, so the estimate matches the result.
+      -Insight     adds the top 5 immediate sub-folders by total size (every file, deletable or
+                   not; "(loose files)" = files directly in the root) and the files kept because
+                   they are newer than the age cutoff. Same walk, no extra disk pass.
+      -ListFiles N keeps the N largest matched files (name + size).
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [string[]]$Include = @('*'),
+        [string[]]$Exclude = @(),
+        [double]$MinAgeHours = 0,
+        [bool]$NoRecurse,
+        [string]$ReadOnlyAllowedUnder,
+        [string[]]$ExcludeDirs = @(),
+        [switch]$SkipHiddenSystem,
+        [switch]$Insight,
+        [int]$ListFiles = 0
+    )
+    $skipped = [System.Collections.Generic.List[object]]::new()
+    $bytes = [int64]0; $count = 0
+    $byChild = @{}
+    $prefix = (ConvertTo-NormalPath $Path).TrimEnd('\') + '\'
+    $ic = [StringComparison]::OrdinalIgnoreCase
+    $listed = [System.Collections.Generic.List[object]]::new()
+    $files = Get-TargetFiles -Path $Path -Include $Include -Exclude $Exclude -MinAgeHours $MinAgeHours -NoRecurse:$NoRecurse `
+        -SkipAttributeProtected -ReadOnlyAllowedUnder $ReadOnlyAllowedUnder -SkipHiddenSystem:$SkipHiddenSystem `
+        -ExcludeDirs $ExcludeDirs -Skipped $skipped
+    foreach ($f in $files) {
+        $bytes += $f.Size; $count++
+        if ($Insight -and $f.Path.StartsWith($prefix, $ic)) {
+            $rel = $f.Path.Substring($prefix.Length); $i = $rel.IndexOf('\')
+            $k = if ($i -lt 0) { '(loose files)' } else { $rel.Substring(0, $i) }
+            $byChild[$k] = [int64]$byChild[$k] + $f.Size
+        }
+        if ($ListFiles -gt 0) { $listed.Add([pscustomobject]@{ Name = [IO.Path]::GetFileName($f.Path); Size = $f.Size }) }
+    }
+    $newerFiles = 0; $newerBytes = [int64]0
+    foreach ($s in $skipped) {
+        if ($s.Reason -like 'Newer than*') { $newerFiles++; $newerBytes += $s.Size }
+        if ($Insight -and $s.Size -gt 0 -and $s.Path.StartsWith($prefix, $ic)) {
+            $rel = $s.Path.Substring($prefix.Length); $i = $rel.IndexOf('\')
+            $k = if ($i -lt 0) { '(loose files)' } else { $rel.Substring(0, $i) }
+            $byChild[$k] = [int64]$byChild[$k] + $s.Size
+        }
+    }
+    $reasons = $skipped | Group-Object Reason | ForEach-Object { "$($_.Count)x $($_.Name)" }
+    $top = @($byChild.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 5 |
+        ForEach-Object { [pscustomobject]@{ Name = $_.Key; Bytes = [int64]$_.Value } })
+    return [pscustomobject]@{
+        Bytes = $bytes; Files = $count; Skipped = $skipped.Count; SkipSummary = ($reasons -join '; ')
+        NewerFiles = $newerFiles; NewerBytes = $newerBytes; TopFolders = $top
+        TopFiles = @($listed | Sort-Object Size -Descending | Select-Object -First $ListFiles)
+    }
+}
+
+function Format-TargetInsight {
+    # One-line "which app fills this folder" summary from Measure-Target -Insight.
+    param([Parameter(Mandatory)]$Measure, [double]$MinAgeHours)
+    $parts = @()
+    if ($Measure.TopFolders) {
+        $parts += 'Top sub-folders: ' + (($Measure.TopFolders | ForEach-Object { "$($_.Name) $(Format-Bytes $_.Bytes)" }) -join ', ') + '.'
+    }
+    if ($Measure.NewerFiles) {
+        $parts += ('Newer than {0} h (kept): {1:N0} files, {2} - an app is still writing here.' -f $MinAgeHours, $Measure.NewerFiles, (Format-Bytes $Measure.NewerBytes))
+    }
+    return ($parts -join ' ')
+}
+
+# ------------------------------------------------------------------------- git
+
+function Invoke-GitRead {
+    # Read-only git call against one folder. Repository discovery cannot climb above $Repo
+    # (GIT_CEILING_DIRECTORIES), optional locks are off so 'status' never rewrites the index,
+    # and git never prompts. Returns @{ Code; Out (stdout lines); Err (stderr lines) } - stderr is kept
+    # apart so warnings (e.g. line-ending notices) never count as 'status' lines.
+    param([Parameter(Mandatory)][string]$Repo, [Parameter(Mandatory)][string[]]$GitArgs)
+    $ErrorActionPreference = 'Continue'
+    $vars = @{ GIT_OPTIONAL_LOCKS = '0'; GIT_TERMINAL_PROMPT = '0'; GIT_CEILING_DIRECTORIES = (Split-Path -Parent $Repo) }
+    $saved = @{}
+    foreach ($k in $vars.Keys) {
+        $saved[$k] = [Environment]::GetEnvironmentVariable($k, 'Process')
+        [Environment]::SetEnvironmentVariable($k, $vars[$k], 'Process')
+    }
+    $out = [System.Collections.Generic.List[string]]::new()
+    $err = [System.Collections.Generic.List[string]]::new()
+    try {
+        & git -C $Repo @GitArgs 2>&1 | ForEach-Object {
+            if ($_ -is [System.Management.Automation.ErrorRecord]) { $err.Add("$_") } elseif ("$_" -ne '') { $out.Add("$_") }
+        }
+        $code = $LASTEXITCODE
+    } finally {
+        foreach ($k in $vars.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k], 'Process') }
+    }
+    return [pscustomobject]@{ Code = $code; Out = @($out); Err = @($err) }
+}
+
+function Get-GitInfo {
+    <#
+    Git state of a folder that holds a '.git' folder (repo) or a '.git' file (worktree or submodule).
+    Returns $null when there is no '.git'. Read-only. Risk = 'Loss' when deleting the folder would
+    lose work:
+      repo / submodule: uncommitted changes, commits on any local branch that no remote has, stash
+                        entries, no remote, linked worktrees outside the folder (they would break).
+      worktree:         uncommitted changes, or commits reachable only from its detached HEAD. Its
+                        branches, commits and stash live in the parent repo, which is kept.
+      any kind:         a state git could not read (git missing, error) counts as loss.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    $root = ConvertTo-NormalPath $Path
+    $dotGit = Join-Path $root '.git'
+    $isDir = Test-Path -LiteralPath $dotGit -PathType Container
+    $isFile = Test-Path -LiteralPath $dotGit -PathType Leaf
+    if (-not $isDir -and -not $isFile) { return $null }
+    $ic = [StringComparison]::OrdinalIgnoreCase
+    $i = [ordered]@{
+        Path = $root; Kind = $(if ($isDir) { 'Repo' } else { 'Worktree' }); ParentRepo = ''; Branch = ''
+        Dirty = 0; Unpushed = 0; Stash = 0; Orphan = 0; Remotes = @(); RemoteUrl = ''; LinkedWorktrees = @()
+        Error = ''; Risk = 'Loss'; Short = ''; Summary = ''
+    }
+    $toPath = { param($s) ConvertTo-NormalPath (([string]$s).Trim() -replace '/', '\') }
+    if (Test-ReparseInChain $dotGit) {
+        $i.Error = 'the .git entry is or goes through a symlink/junction'
+    } elseif (-not (Get-Command git -CommandType Application -ErrorAction SilentlyContinue)) {
+        $i.Error = 'git is not on PATH'
+    } else {
+        $rp = Invoke-GitRead $root @('rev-parse', '--path-format=absolute', '--show-toplevel', '--git-dir', '--git-common-dir')
+        if ($rp.Code -ne 0 -or $rp.Out.Count -lt 3) {
+            $i.Error = "git cannot read it ($(@($rp.Err)[-1]))"
+        } elseif (-not (& $toPath $rp.Out[0]).Equals($root, $ic)) {
+            $i.Error = "git resolves it to another repository ($(& $toPath $rp.Out[0]))"
+        } else {
+            $gitDir = & $toPath $rp.Out[1]
+            $common = & $toPath $rp.Out[2]
+            if ($isFile) {
+                if (-not $gitDir.Equals($common, $ic)) {
+                    $i.Kind = 'Worktree'
+                    $i.ParentRepo = if ((Split-Path -Leaf $common) -eq '.git') { Split-Path -Parent $common } else { $common }
+                } else {
+                    $i.Kind = 'Submodule'
+                }
+            }
+            $b = Invoke-GitRead $root @('symbolic-ref', '--short', '-q', 'HEAD')
+            $i.Branch = if ($b.Code -eq 0 -and $b.Out.Count) { $b.Out[0].Trim() } else { 'detached HEAD' }
+            $st = Invoke-GitRead $root @('status', '--porcelain')
+            if ($st.Code -ne 0) { $i.Error = "git status failed ($(@($st.Err)[-1]))" }
+            $i.Dirty = $st.Out.Count
+            $up = Invoke-GitRead $root @('rev-list', '--count', '--branches', '--not', '--remotes')
+            if ($up.Code -eq 0 -and $up.Out.Count) { $i.Unpushed = [int]$up.Out[0] } elseif (-not $i.Error) { $i.Error = 'git rev-list failed' }
+            $rm = Invoke-GitRead $root @('remote')
+            $i.Remotes = @($rm.Out | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+            if ($i.Remotes.Count) {
+                $u = Invoke-GitRead $root @('remote', 'get-url', $i.Remotes[0])
+                if ($u.Code -eq 0 -and $u.Out.Count) { $i.RemoteUrl = $u.Out[0].Trim() }
+            }
+            if ($i.Kind -eq 'Worktree') {
+                $o = Invoke-GitRead $root @('rev-list', '--count', 'HEAD', '--not', '--branches', '--remotes')
+                if ($o.Code -eq 0 -and $o.Out.Count) { $i.Orphan = [int]$o.Out[0] }
+            } else {
+                $sl = Invoke-GitRead $root @('stash', 'list')
+                if ($sl.Code -eq 0) { $i.Stash = $sl.Out.Count }
+                $wl = Invoke-GitRead $root @('worktree', 'list', '--porcelain')
+                $i.LinkedWorktrees = @($wl.Out | Where-Object { $_ -like 'worktree *' } |
+                    ForEach-Object { & $toPath $_.Substring(9) } |
+                    Where-Object { -not (Test-PathUnder $_ $root) -and (Test-Path -LiteralPath $_) })
+            }
+        }
+    }
+
+    $loss = [System.Collections.Generic.List[string]]::new()
+    if ($i.Error) {
+        $loss.Add("git state could not be checked: $($i.Error); assume unsaved work")
+    } else {
+        if ($i.Dirty) { $loss.Add("$($i.Dirty) uncommitted change(s)") }
+        if ($i.Kind -eq 'Worktree') {
+            if ($i.Orphan) { $loss.Add("$($i.Orphan) commit(s) only on its detached HEAD") }
+        } else {
+            if ($i.Unpushed) { $loss.Add("$($i.Unpushed) commit(s) on local branches that no remote has") }
+            if ($i.Stash) { $loss.Add("$($i.Stash) stash entr$(if ($i.Stash -eq 1) { 'y' } else { 'ies' })") }
+            if (-not $i.Remotes.Count) { $loss.Add('no remote') }
+            if ($i.LinkedWorktrees.Count) { $loss.Add("$($i.LinkedWorktrees.Count) linked worktree(s) outside this folder would break ($($i.LinkedWorktrees -join ', '))") }
+        }
+    }
+    $i.Risk = if ($loss.Count) { 'Loss' } else { 'None' }
+    $i.Short = $loss -join ', '
+    $what = switch ($i.Kind) {
+        'Worktree'  { "git worktree of $($i.ParentRepo) (branch $($i.Branch))" }
+        'Submodule' { "git submodule (branch $($i.Branch))" }
+        default     { "git repo (branch $($i.Branch))" }
+    }
+    $remote = if ($i.Remotes.Count) { "$($i.Remotes[0])$(if ($i.RemoteUrl) { " $($i.RemoteUrl)" })" } else { '' }
+    if ($i.Risk -eq 'Loss') {
+        $i.Summary = "WORK WILL BE LOST: $what - $($loss -join '; ')."
+    } elseif ($i.Kind -eq 'Worktree') {
+        $kept = if ($i.Unpushed) { " $($i.Unpushed) commit(s) not pushed yet stay in the parent repo." } else { '' }
+        $i.Summary = "$what - clean. Its branches and stash live in the parent repo, which is kept; 'git worktree prune' runs there after deletion.$kept"
+    } else {
+        $i.Summary = "$what - clean, every local branch pushed, no stash - recoverable from $remote."
+    }
+    return [pscustomobject]$i
+}
+
+function Get-GitSummary {
+    <#
+    Git view of a custom path: the path itself when it is a repo/worktree, otherwise its
+    immediate sub-folders that are (e.g. a workspace folder). Returns
+    @{ Kind = Repo|Worktree|Submodule|Container|None; ParentRepo; Risk = None|Loss; Note; Children }.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    $self = Get-GitInfo -Path $Path
+    if ($self) {
+        return [pscustomobject]@{ Kind = $self.Kind; ParentRepo = $self.ParentRepo; Risk = $self.Risk; Note = $self.Summary; Children = @() }
+    }
+    $children = @(Get-ChildItem -LiteralPath $Path -Directory -Force -ErrorAction SilentlyContinue |
+        Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and -not (Test-UnsafeFileName $_.Name) } |
+        ForEach-Object { Get-GitInfo -Path $_.FullName } | Where-Object { $_ })
+    if (-not $children.Count) {
+        return [pscustomobject]@{ Kind = 'None'; ParentRepo = ''; Risk = 'None'; Note = ''; Children = @() }
+    }
+    $lossy = @($children | Where-Object Risk -eq 'Loss')
+    if ($lossy.Count) {
+        $list = ($lossy | Select-Object -First 10 | ForEach-Object { "$(Split-Path -Leaf $_.Path) ($($_.Short))" }) -join '; '
+        $more = if ($lossy.Count -gt 10) { "; +$($lossy.Count - 10) more" } else { '' }
+        $note = "WORK WILL BE LOST: contains $($children.Count) git repo(s)/worktree(s); $($lossy.Count) would lose work: $list$more."
+        $risk = 'Loss'
+    } else {
+        $note = "Contains $($children.Count) git repo(s)/worktree(s), all clean and pushed."
+        $risk = 'None'
+    }
+    return [pscustomobject]@{ Kind = 'Container'; ParentRepo = ''; Risk = $risk; Note = $note; Children = $children }
+}
+
+# --------------------------------------------------------- native dev-cache tools
+
+function Get-NativeToolPath {
+    # Real executable of a CLI on PATH (.exe/.cmd/.bat), never a PowerShell alias or function.
+    param([Parameter(Mandatory)][string]$Name)
+    $cmd = @(Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue) |
+        Where-Object { $_ -and [IO.Path]::GetExtension($_.Source) -in '.exe', '.cmd', '.bat', '.com' } |
+        Select-Object -First 1
+    if ($cmd) { return $cmd.Source } else { return $null }
+}
+
+function Invoke-NativeTool {
+    # Runs a CLI without a shell, stdin closed, output captured. Returns @{ Code; Out; TimedOut }.
+    # On timeout the process is left alone (never killed) and TimedOut is set.
+    param([Parameter(Mandatory)][string]$Exe, [string[]]$ToolArgs = @(), [int]$TimeoutSec = 60)
+    $psi = [System.Diagnostics.ProcessStartInfo]::new($Exe)
+    if ($psi.PSObject.Properties['ArgumentList']) {
+        foreach ($a in $ToolArgs) { $psi.ArgumentList.Add($a) }
+    } else {
+        $psi.Arguments = (@($ToolArgs) | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' '
+    }
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.RedirectStandardInput = $true
+    $psi.CreateNoWindow = $true
+    try { $p = [System.Diagnostics.Process]::Start($psi) } catch {
+        return [pscustomobject]@{ Code = -1; Out = @("$($_.Exception.Message)"); TimedOut = $false }
+    }
+    $p.StandardInput.Close()
+    $so = $p.StandardOutput.ReadToEndAsync()
+    $se = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit($TimeoutSec * 1000)) {
+        return [pscustomobject]@{ Code = -1; Out = @("timed out after $TimeoutSec s (process left running)"); TimedOut = $true }
+    }
+    $p.WaitForExit()
+    $lines = @(($so.Result + "`n" + $se.Result) -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    return [pscustomobject]@{ Code = $p.ExitCode; Out = $lines; TimedOut = $false }
+}
+
+function Resolve-NativeCacheTarget {
+    <#
+    Read-only discovery for a NativeCommand catalog entry (Tool, PathArgs, CleanArgs, MeasureSub).
+    Returns $null unless the tool is on PATH, it reports a cache folder that exists and the
+    measured part is bigger than 0. Otherwise @{ Exe; Path; MeasurePath; SizeBytes; Files;
+    Command; Blocked } where Blocked explains a refusal (protected path, symlink/junction).
+    #>
+    param([Parameter(Mandatory)][hashtable]$Target)
+    $exe = Get-NativeToolPath $Target['Tool']
+    if (-not $exe) { return $null }
+    $r = Invoke-NativeTool -Exe $exe -ToolArgs ([string[]]$Target['PathArgs']) -TimeoutSec 60
+    if ($r.Code -ne 0 -or -not $r.Out.Count) { return $null }
+    $dir = $r.Out[-1].Trim('"', ' ')
+    if (-not $dir -or -not [IO.Path]::IsPathRooted($dir)) { return $null }
+    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return $null }
+    $dir = ConvertTo-NormalPath $dir
+    $measure = if ($Target['MeasureSub']) { Join-Path $dir $Target['MeasureSub'] } else { $dir }
+    if (-not (Test-Path -LiteralPath $measure -PathType Container)) { return $null }
+    $blocked = ''
+    $prot = Get-PathProtection $dir
+    if ($prot.Level -eq 'Critical') { $blocked = "Protected: $($prot.Reason)" }
+    elseif (Test-IsPersonalRoot $dir) { $blocked = 'Cache folder is a user data root' }
+    elseif (Test-ReparseInChain $dir) { $blocked = 'Cache folder is or goes through a symlink/junction' }
+    $m = if ($blocked) { [pscustomobject]@{ Bytes = [int64]0; Files = 0 } } else { Measure-Tree $measure }
+    if (-not $blocked -and $m.Bytes -le 0) { return $null }
+    return [pscustomobject]@{
+        Exe = $exe; Path = $dir; MeasurePath = $measure; SizeBytes = [int64]$m.Bytes; Files = $m.Files
+        Command = "$($Target['Tool']) $(([string[]]$Target['CleanArgs']) -join ' ')"; Blocked = $blocked
+    }
+}
+
+# -------------------------------------------------------------- deletion work unit
+
+# Deletes one work unit (a top-level folder, the root's own files, or a single file) and returns
+# counters plus its audit lines. Self-contained so it can run in a parallel runspace: it uses no
+# module function. Per-entry checks: stays under the approved root, no symlink/junction, no
+# reserved name, not in an excluded folder, matches Include and no Exclude, old enough, not
+# read-only/system; files in use or denied are skipped, never forced.
+# Only attribute change anywhere in the skill: when $Ctx.GitDirPrefix is set (the '<root>\.git\'
+# folder of an approved custom git repo, under the approved root), a ReadOnly file under that
+# prefix that is NOT System gets ReadOnly cleared right before deletion, logged 'ClearReadOnly'.
+# If the delete then fails, ReadOnly is put back.
+$script:UnitWork = {
+    param($Unit, $Ctx)
+    $res = [pscustomobject]@{ Deleted = 0; Freed = [int64]0; Skipped = 0; Errors = 0; Escaped = $null
+                              Lines = [System.Text.StringBuilder]::new() }
+    $ic = [StringComparison]::OrdinalIgnoreCase
+    $ro = [IO.FileAttributes]::ReadOnly
+    $sys = [IO.FileAttributes]::System
+    $hidSys = [IO.FileAttributes]::Hidden -bor $sys
+    $exDirs = @($Ctx['ExcludeDirs'] | Where-Object { $_ } | ForEach-Object { ([string]$_).TrimEnd('\') })
+    $gitPrefix = [string]$Ctx['GitDirPrefix']
+    if ($gitPrefix -and -not $gitPrefix.StartsWith($Ctx.RootPrefix, $ic)) { $gitPrefix = '' }   # never outside the root
+    $log = {
+        param($path, $size, $action, $result, $reason)
+        $q = { param($s) '"' + ([string]$s).Replace('"', '""') + '"' }
+        [void]$res.Lines.AppendLine((@((Get-Date).ToString('yyyy-MM-ddTHH:mm:ss.fffK'), $Ctx.Phase, $Ctx.Id,
+            (& $q $path), $size, $Ctx.Risk, $action, $result, (& $q $reason)) -join ','))
+    }
+    $skip = { param($path, $size, $reason) $res.Skipped++; & $log $path $size 'None' 'Skipped' $reason }
+    $file = {
+        param([IO.FileInfo]$f)
+        $match = $false
+        foreach ($pat in $Ctx.Include) { if ($f.Name -like $pat) { $match = $true; break } }
+        if (-not $match) { return }
+        foreach ($pat in @($Ctx['Exclude'])) { if ($pat -and $f.Name -like $pat) { return } }
+        if ($Ctx['SkipHiddenSystem'] -and (($f.Attributes -band $hidSys) -eq $hidSys)) { return }
+        if ($f.LastWriteTime -gt $Ctx.Cutoff) { & $skip $f.FullName 0 "Newer than $($Ctx.MinAgeHours) h"; return }
+        $cleared = $false
+        if ($f.Attributes -band ($ro -bor $sys)) {
+            $gitOk = $gitPrefix -and -not ($f.Attributes -band $sys) -and $f.FullName.StartsWith($gitPrefix, $ic)
+            if (-not $gitOk) { & $skip $f.FullName $f.Length 'Read-only/system attribute (not altered)'; return }
+            if ($Ctx['DryRun']) {
+                & $log $f.FullName $f.Length 'ClearReadOnly' 'WouldClear' 'Read-only file under the approved repo .git folder'
+            } else {
+                try {
+                    $f.Attributes = $f.Attributes -band (-bnot $ro)
+                    $cleared = $true
+                    & $log $f.FullName $f.Length 'ClearReadOnly' 'Done' 'Read-only file under the approved repo .git folder'
+                } catch {
+                    & $skip $f.FullName $f.Length "Read-only attribute could not be cleared: $($_.Exception.GetType().Name)"; return
+                }
+            }
+        }
+        $size = $f.Length
+        if ($Ctx['DryRun']) { $res.Deleted++; $res.Freed += $size; & $log $f.FullName $size 'Delete' 'WouldDelete' ''; return }
+        try {
+            $f.Delete()
+            $res.Deleted++; $res.Freed += $size
+            & $log $f.FullName $size 'Delete' 'Deleted' ''
+        } catch [System.UnauthorizedAccessException] {
+            $res.Skipped++; & $log $f.FullName $size 'Delete' 'Skipped' 'Access denied (permissions not bypassed)'
+        } catch [System.IO.IOException] {
+            $res.Skipped++; & $log $f.FullName $size 'Delete' 'Skipped' 'In use (not forced)'
+        } catch {
+            $res.Errors++; & $log $f.FullName $size 'Delete' 'Error' $_.Exception.Message
+        }
+        if ($cleared -and $f.Exists) {
+            try { $f.Refresh(); if ($f.Exists) { $f.Attributes = $f.Attributes -bor $ro } } catch { }
+        }
+    }
+
+    if ($Unit['IsFile']) { & $file ([IO.FileInfo]::new($Unit.Path)); return $res }
+
+    $start = [IO.DirectoryInfo]::new($Unit.Path)
+    if (-not $start.FullName.Equals($Ctx.RootPrefix.TrimEnd('\'), $ic) -and -not $start.FullName.StartsWith($Ctx.RootPrefix, $ic)) {
+        $res.Escaped = $start.FullName; return $res
+    }
+    if ($start.Attributes -band [IO.FileAttributes]::ReparsePoint) { & $skip $start.FullName 0 'Symlink/junction not followed'; return $res }
+    if ($start.Name -match $Ctx.UnsafeName) { & $skip $start.FullName 0 'Reserved device name or trailing dot/space (not handled)'; return $res }
+    if ($exDirs -contains $start.FullName.TrimEnd('\')) { & $skip $start.FullName 0 'Excluded folder (current run)'; return $res }
+
+    $dirs = [System.Collections.Generic.List[IO.DirectoryInfo]]::new()
+    if (-not $Unit['IsRoot']) { $dirs.Add($start) }
+    $stack = [System.Collections.Generic.Stack[IO.DirectoryInfo]]::new()
+    $stack.Push($start)
+    while ($stack.Count) {
+        $d = $stack.Pop()
+        try {
+            foreach ($e in $d.EnumerateFileSystemInfos()) {
+                if (-not $e.FullName.StartsWith($Ctx.RootPrefix, $ic)) { $res.Escaped = $e.FullName; return $res }
+                if ($e.Attributes -band [IO.FileAttributes]::ReparsePoint) { & $skip $e.FullName 0 'Symlink/junction not followed'; continue }
+                if ($e.Name -match $Ctx.UnsafeName) { & $skip $e.FullName 0 'Reserved device name or trailing dot/space (not handled)'; continue }
+                if ($e -is [IO.DirectoryInfo]) {
+                    if ($Unit['IsRoot']) { continue }
+                    if ($exDirs -contains $e.FullName) { & $skip $e.FullName 0 'Excluded folder (current run)'; continue }
+                    $dirs.Add($e); $stack.Push($e)
+                    continue
+                }
+                & $file $e
+            }
+        } catch {
+            & $skip $d.FullName 0 "Not readable: $($_.Exception.GetType().Name)"
+        }
+    }
+    # Deepest folders first; only folders that ended up empty are removed, never the approved root.
+    if ($Ctx['RemoveEmpty']) {
+        for ($i = $dirs.Count - 1; $i -ge 0; $i--) {
+            try {
+                if (-not $dirs[$i].EnumerateFileSystemInfos().GetEnumerator().MoveNext()) {
+                    $dirs[$i].Delete()
+                    & $log $dirs[$i].FullName 0 'RemoveEmptyDir' 'Deleted' ''
+                }
+            } catch { }
+        }
+    }
+    return $res
+}
+
+function Get-UnitWorkText {
+    # Source of the work unit, for parallel runspaces ([scriptblock]::Create in each worker).
+    return $script:UnitWork.ToString()
+}
+
+function Invoke-UnitWork {
+    # Runs one work unit in the current runspace (sequential fallback and unit tests).
+    param([Parameter(Mandatory)][hashtable]$Unit, [Parameter(Mandatory)][hashtable]$Ctx)
+    return & $script:UnitWork $Unit $Ctx
+}
+
+function Remove-EmptyDirectories {
+    <#
+    After an approved Custom item was deleted: removes folders that are now empty, deepest
+    first, strictly inside $Root (and $Root itself with -IncludeRoot). Never follows or deletes
+    symlinks/junctions: they are not walked, and a folder that holds one is not empty. Folders
+    with reserved names are left alone. Returns one record per folder: Path, Result, Reason.
+    #>
+    param([Parameter(Mandatory)][string]$Root, [switch]$IncludeRoot, [switch]$DryRun)
+    $out = [System.Collections.Generic.List[object]]::new()
+    $root = ConvertTo-NormalPath $Root
+    $info = [IO.DirectoryInfo]::new($root)
+    if (-not $info.Exists) { return $out }
+    if ($info.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        $out.Add([pscustomobject]@{ Path = $root; Result = 'Skipped'; Reason = 'Root is a symlink/junction' }); return $out
+    }
+    $prefix = "$root\"
+    $ic = [StringComparison]::OrdinalIgnoreCase
+    $all = [System.Collections.Generic.List[IO.DirectoryInfo]]::new()
+    $stack = [System.Collections.Generic.Stack[IO.DirectoryInfo]]::new()
+    $stack.Push($info)
+    while ($stack.Count) {
+        $d = $stack.Pop()
+        try {
+            foreach ($c in $d.EnumerateDirectories()) {
+                if (-not $c.FullName.StartsWith($prefix, $ic)) { continue }
+                if ($c.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+                if (Test-UnsafeFileName $c.Name) { continue }
+                $all.Add($c); $stack.Push($c)
+            }
+        } catch { }
+    }
+    if ($IncludeRoot) { $all.Insert(0, $info) }
+    # Dry-run: folders already reported as removable count as gone, so their parents are reported too.
+    $gone = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    # Pre-order list reversed: every folder comes after all of its descendants.
+    for ($i = $all.Count - 1; $i -ge 0; $i--) {
+        $d = $all[$i]
+        try {
+            $d.Refresh()
+            if (-not $d.Exists) { continue }
+            if ($d.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            $busy = $false
+            foreach ($e in $d.EnumerateFileSystemInfos()) { if (-not $gone.Contains($e.FullName)) { $busy = $true; break } }
+            if ($busy) { continue }
+            if ($DryRun) {
+                [void]$gone.Add($d.FullName)
+                $out.Add([pscustomobject]@{ Path = $d.FullName; Result = 'WouldDelete'; Reason = 'Empty folder' }); continue
+            }
+            $d.Delete()
+            $out.Add([pscustomobject]@{ Path = $d.FullName; Result = 'Deleted'; Reason = 'Empty folder' })
+        } catch {
+            $out.Add([pscustomobject]@{ Path = $d.FullName; Result = 'Skipped'; Reason = "Not removed: $($_.Exception.GetType().Name)" })
+        }
+    }
+    return $out
+}
+
+# --------------------------------------------------------------- big folders (info)
+
+function Get-BigFolderHint {
+    param([Parameter(Mandatory)][string]$Name)
+    switch -Wildcard ($Name) {
+        '.cache'             { return 'Often Hugging Face / pip / model caches - check which app owns it before deleting.' }
+        '.claude'            { return 'Claude Code sessions, projects and history - manage it from Claude Code.' }
+        'Claude*'            { return 'Claude app data - manage it from the app.' }
+        'Docker'             { return 'Docker Desktop data - see the Docker items of this report (run without -SkipContainers).' }
+        'wsl'                { return 'WSL / Docker virtual disks - see the WSL and Docker items (run without -SkipContainers).' }
+        'WindowsDiskCleaner' { return "This skill's own run logs; the SELF-RUNS item cleans runs older than 7 days." }
+        'go'                 { return "Go workspace; its module cache is cleaned with 'go clean -modcache'." }
+        'npm-cache'          { return "npm cache; 'npm cache clean --force'." }
+        'uv'                 { return "uv cache; 'uv cache clean'." }
+        'pnpm'               { return "pnpm store; 'pnpm store prune'." }
+        '.gradle'            { return 'Gradle home; the caches sub-folder is the USR-GRADLE item.' }
+        '.vscode'            { return 'VS Code extensions - remove unused extensions from VS Code.' }
+        '.nuget'             { return "NuGet global packages; 'dotnet nuget locals global-packages --clear'." }
+        '.m2'                { return 'Maven local repository - re-downloaded by the next build.' }
+        default              { return '' }
+    }
+}
+
+function Get-UncoveredBigFolders {
+    <#
+    Info only, never actionable. Immediate sub-folders of $Parents that are at least $MinBytes,
+    are not protected (Critical), are not symlinks/junctions and are not already covered by a
+    planned item (same path, ancestor or descendant of one). Returns Path, Bytes, Files, Hint.
+    #>
+    param(
+        [Parameter(Mandatory)][string[]]$Parents,
+        [string[]]$Covered = @(),
+        [int64]$MinBytes = 1GB
+    )
+    $cov = @($Covered | Where-Object { $_ -and [IO.Path]::IsPathRooted($_) } | ForEach-Object { ConvertTo-NormalPath $_ })
+    foreach ($parent in $Parents) {
+        if (-not (Test-Path -LiteralPath $parent -PathType Container)) { continue }
+        foreach ($d in Get-ChildItem -LiteralPath $parent -Directory -Force -ErrorAction SilentlyContinue) {
+            if ($d.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            if (Test-UnsafeFileName $d.Name) { continue }
+            if ((Get-PathProtection $d.FullName).Level -eq 'Critical') { continue }
+            $hit = $false
+            foreach ($c in $cov) { if ((Test-PathUnder $c $d.FullName) -or (Test-PathUnder $d.FullName $c)) { $hit = $true; break } }
+            if ($hit) { continue }
+            $m = Measure-FolderSize $d.FullName
+            if ($m.Bytes -lt $MinBytes) { continue }
+            [pscustomobject]@{ Path = $d.FullName; Bytes = [int64]$m.Bytes; Files = $m.Files; Hint = Get-BigFolderHint $d.Name }
+        }
+    }
 }
 
 # ------------------------------------------------------------------- reporting
