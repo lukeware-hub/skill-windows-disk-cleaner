@@ -15,6 +15,7 @@ Learnings from a real cleanup session on Windows 11.
 - Report section "Big folders not covered (info only)" (`-SkipBigFolders` to skip); never actionable, and user data roots (Documents, OneDrive, ...) are never measured or listed.
 - `DOCKER-DISKCAP` report item: Docker data disk type, max size and the `DiskSizeMiB` setting, with guidance; the skill never edits Docker or WSL settings.
 - `-ApproveAllSafe` no longer selects custom paths or items that need individual approval.
+- Output rule: every reply under the skill presents its facts as plain-language tables (clear columns, risk in words, a "Total" row, warnings in bold above the table), so a non-technical user understands it.
 - Pester tests in `tests/` (`tests\Run-Tests.ps1`).
 
 ## 0.2.0

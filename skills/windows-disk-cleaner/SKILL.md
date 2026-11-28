@@ -16,6 +16,36 @@ then get an explicit confirmation for that exact list. No confirmation, no actio
 on re-runs, retries and "just the rest". A new plan or a changed selection needs a new estimate
 and a new confirmation.
 
+**Output rule - plain-language tables, always.** Every reply under this skill (status, report,
+estimate, confirmation, result, refusal, error) presents its facts in Markdown tables with clear
+columns and rows, in the session language, written so a person with no technical background
+understands what is happening and why:
+- One short sentence above each table says what it shows and why it matters ("Itens que podem ser
+  apagados sem risco para o Windows").
+- Plain words in every cell: say what a thing is and what happens if it is removed ("cache = cópia
+  temporária que o programa baixa de novo quando precisar"). No unexplained jargon or acronyms; a
+  technical term may follow in parentheses.
+- Risk in words, not codes: "Seguro" (pode apagar), "Atenção" (pode apagar, mas leia a nota),
+  "Crítico" (a skill nunca apaga). Sizes in GB/MB with the session's number format.
+- A full path only where the user must recognise or approve the item by name; otherwise a short,
+  familiar name ("Lixeira", "Cache do Chrome").
+- Safety warnings (work that will be lost, something that will stop) go in **bold** above the table,
+  never only inside a cell.
+- Technical details (Ids for approval stay in the table; commands, `audit.csv`/`report.md` paths,
+  exit codes) go in one short "Detalhes técnicos" line after the tables.
+- Totals get their own last row ("Total").
+
+Suggested columns per stage:
+
+| Stage | Columns |
+|---|---|
+| Disk / status | Disco · Tamanho · Livre · % livre · Situação |
+| Survey items | Id · O que é · Tamanho · Risco · O que acontece se apagar |
+| Git in custom paths | Pasta · Situação do git · O que seria perdido · Como evitar a perda |
+| Estimate / confirmation | Id · O que será limpo · Espaço que deve liberar · Observação |
+| Result | Item · O que foi feito · Espaço liberado · O que ficou e por quê |
+| Big folders (info only) | Pasta · Tamanho · O que costuma ser · O que fazer |
+
 **Always offer autocomplete for the next step.** Every reply under this skill ends with next-step
 suggestions picked for the current stage (see "Phrase suggestions" below), in the session language,
 matching what the skill can actually do at that point:
@@ -257,7 +287,8 @@ folder (if already created) instead of waiting or sleeping. Then end the turn wi
 "Survey running" suggestions (text block only, no choice dialog). When the completion notice
 arrives, present the full report as described below.
 
-Read `report.md` and present it to the user in the session language:
+Read `report.md` and present it to the user in the session language, as plain-language tables
+(see "Output rule" at the top):
 1. Disk table (size, free, free %).
 2. Items grouped **Safe / Attention / Critical**, sorted by size, each with its **Id**, path, size, file
    count and the note. Merge tiny items (< 1 MB) into one line per category to keep it readable.
@@ -299,8 +330,8 @@ Never run `Invoke-DiskCleanup.ps1` without explicit approval in the conversation
 
 1. Run the cleanup script **without** `-Confirmed`. It changes nothing; it prints the selected items,
    refused items and `ESTIMATE_BYTES` (expected gain).
-2. Show the user: each item with its expected gain, the total, and the reminder that the real gain can
-   be lower. Ask "Confirma a limpeza que deve liberar ~X?" with `AskUserQuestion`.
+2. Show the user a table: each item with its expected gain, a "Total" row, and the reminder that the
+   real gain can be lower. Ask "Confirma a limpeza que deve liberar ~X?" with `AskUserQuestion`.
 3. Only after an explicit "yes" for that estimate, run the same command with `-Confirmed`.
 
 ```powershell
@@ -324,8 +355,9 @@ stop, show the reason from `audit.csv`, and do not retry until the cause is unde
 
 ### Step 6 - Validation and final report
 
-From the script output and `result.json`, report per item: status, files deleted, bytes freed,
-files skipped and why (group `audit.csv` by `Reason`), plus disk free space before/after.
+From the script output and `result.json`, report in a table, one row per item: what was done, files
+deleted, space freed, files skipped and why in plain words (group `audit.csv` by `Reason`), plus a
+second table with disk free space before/after.
 Explain the difference between "sum of deleted files" and the measured free-space delta (other
 processes write to the disk meanwhile; DISM/Recycle Bin are measured only by the delta).
 Give the paths of `audit.csv`, `report.md` and `result.json`.
