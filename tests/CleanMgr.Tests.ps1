@@ -171,6 +171,57 @@ Describe 'Invoke-CleanMgrRun' {
         Get-Flag 'Windows Upgrade Log Files' | Should -BeNullOrEmpty
         Get-Flag 'Temporary Setup Files' | Should -BeNullOrEmpty
     }
+    It 'restores every value and still returns a result when every audit write throws' {
+        New-ItemProperty -LiteralPath (Join-Path $keyRoot 'Temporary Setup Files') -Name $flag -Value 7 -PropertyType DWord | Out-Null
+        Mock -ModuleName DiskCleaner.CleanMgr Write-AuditLog { throw 'disk full' }
+        $dir = New-TestRoot
+        try {
+            $w = New-AuditLog -Path (Join-Path $dir 'audit.csv')
+            try {
+                $r = Invoke-CleanMgrRun -Handlers @('Windows Upgrade Log Files', 'Temporary Setup Files') -KeyRoot $keyRoot -Audit $w
+            } finally { $w.Dispose() }
+        } finally { Remove-TestRoot $dir }
+        $r | Should -Not -BeNullOrEmpty
+        $r.Status | Should -BeIn @('Done', 'Error')
+        Get-Flag 'Windows Upgrade Log Files' | Should -BeNullOrEmpty
+        Get-Flag 'Temporary Setup Files' | Should -Be 7
+    }
+    It 'restores every value and still returns a result when the audit writer is disposed' {
+        $dir = New-TestRoot
+        try {
+            $w = New-AuditLog -Path (Join-Path $dir 'audit.csv')
+            $w.Dispose()
+            $r = Invoke-CleanMgrRun -Handlers @('Windows Upgrade Log Files', 'Temporary Setup Files') -KeyRoot $keyRoot -Audit $w
+        } finally { Remove-TestRoot $dir }
+        $r | Should -Not -BeNullOrEmpty
+        Get-Flag 'Windows Upgrade Log Files' | Should -BeNullOrEmpty
+        Get-Flag 'Temporary Setup Files' | Should -BeNullOrEmpty
+    }
+    It 'restores the other handlers when one restore fails' {
+        # Pester 6 has no fallback to the real command for a filtered mock, so one mock fails the first
+        # handler and removes the value (none existed before) for the others.
+        Mock -ModuleName DiskCleaner.CleanMgr Restore-CleanMgrValue {
+            if ($Previous.Handler -eq 'Windows Upgrade Log Files') { throw 'access denied' }
+            Remove-ItemProperty -LiteralPath $Previous.Path -Name $Name -Force -ErrorAction Stop
+            'removed the value this run created'
+        }
+        $dir = New-TestRoot
+        try {
+            $csv = Join-Path $dir 'audit.csv'
+            $w = New-AuditLog -Path $csv
+            try {
+                $r = Invoke-CleanMgrRun -Handlers @('Windows Upgrade Log Files', 'Temporary Setup Files', 'DownloadsFolder') -KeyRoot $keyRoot -Audit $w
+            } finally { $w.Dispose() }
+            $rows = @(Import-Csv -LiteralPath $csv | Where-Object Action -eq 'RegistryRestore')
+            $rows.Count | Should -Be 3
+            @($rows | Where-Object Result -eq 'Error').Count | Should -Be 1
+        } finally { Remove-TestRoot $dir }
+        $r.Status | Should -Be 'Error'
+        $r.Detail | Should -Match 'access denied'
+        Get-Flag 'Temporary Setup Files' | Should -BeNullOrEmpty
+        Get-Flag 'DownloadsFolder' | Should -BeNullOrEmpty
+        Should -Invoke -ModuleName DiskCleaner.CleanMgr Restore-CleanMgrValue -Times 3 -Exactly
+    }
     It 'logs one RegistrySet and one RegistryRestore line per value' {
         $dir = New-TestRoot
         try {

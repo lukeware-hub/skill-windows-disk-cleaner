@@ -70,6 +70,21 @@ function Write-CleanMgrAudit {
         -Action $Action -Result $Result -Reason $Reason
 }
 
+function Restore-CleanMgrValue {
+    # Puts back the value recorded before the run (same data and kind), or removes the value the run
+    # created. Returns a short description; throws on failure.
+    param([Parameter(Mandatory)]$Previous, [Parameter(Mandatory)][string]$Name)
+    if ($Previous.Exists) {
+        New-ItemProperty -LiteralPath $Previous.Path -Name $Name -Value $Previous.Value -PropertyType $Previous.Kind -Force -ErrorAction Stop | Out-Null
+        return "restored previous value $($Previous.Value) ($($Previous.Kind))"
+    }
+    $key = Get-Item -LiteralPath $Previous.Path -ErrorAction Stop
+    if (@($key.GetValueNames()) -contains $Name) {
+        Remove-ItemProperty -LiteralPath $Previous.Path -Name $Name -Force -ErrorAction Stop
+    }
+    return 'removed the value this run created'
+}
+
 function Invoke-CleanMgrRun {
     # Runs cleanmgr /sagerun:<slot> once for the given handlers:
     #   refuse (missing handler, foreign StateFlags) -> record previous values -> set DWORD 2 ->
@@ -143,27 +158,27 @@ function Invoke-CleanMgrRun {
     } catch {
         $result.Status = 'Error'; $result.Detail = "cleanmgr run failed: $($_.Exception.Message)"
     } finally {
-        foreach ($p in $written) {
+        # Every value is restored first, with no audit call in this path, so nothing (a full disk, a
+        # disposed audit writer) can stop the remaining restores. The audit lines are written afterwards.
+        $outcomes = foreach ($p in $written) {
             try {
-                if ($p.Exists) {
-                    New-ItemProperty -LiteralPath $p.Path -Name $name -Value $p.Value -PropertyType $p.Kind -Force -ErrorAction Stop | Out-Null
-                    $what = "restored previous value $($p.Value) ($($p.Kind))"
-                } else {
-                    $key = Get-Item -LiteralPath $p.Path
-                    if (@($key.GetValueNames()) -contains $name) {
-                        Remove-ItemProperty -LiteralPath $p.Path -Name $name -Force -ErrorAction Stop
-                    }
-                    $what = 'removed the value this run created'
-                }
-                Write-CleanMgrAudit $Audit $Phase $targetId "$($p.Path)\$name" 'RegistryRestore' 'Done' $what
+                $what = Restore-CleanMgrValue -Previous $p -Name $name
+                [pscustomobject]@{ Path = "$($p.Path)\$name"; Result = 'Done'; Reason = $what }
             } catch {
-                $result.Status = 'Error'
-                $result.Detail = "$($result.Detail) Restore of $($p.Path)\$name failed: $($_.Exception.Message)".Trim()
-                Write-CleanMgrAudit $Audit $Phase $targetId "$($p.Path)\$name" 'RegistryRestore' 'Error' $_.Exception.Message
+                [pscustomobject]@{ Path = "$($p.Path)\$name"; Result = 'Error'; Reason = [string]$_.Exception.Message }
             }
         }
+        foreach ($o in @($outcomes)) {
+            if ($o.Result -eq 'Error') {
+                $result.Status = 'Error'
+                $result.Detail = "$($result.Detail) Restore of $($o.Path) failed: $($o.Reason)".Trim()
+            }
+            try { Write-CleanMgrAudit $Audit $Phase $targetId $o.Path 'RegistryRestore' $o.Result $o.Reason } catch { }
+        }
     }
-    if ($ran) { $result.FreedBytes = [math]::Max([int64]0, (Get-SystemDriveFreeBytes) - $before) }
+    if ($ran) {
+        try { $result.FreedBytes = [math]::Max([int64]0, (Get-SystemDriveFreeBytes) - $before) } catch { }
+    }
     return $result
 }
 
