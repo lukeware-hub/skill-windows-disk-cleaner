@@ -68,7 +68,7 @@ $nextId = 1
 function Add-PlanItem {
     param([hashtable]$Data)
     # Fields every item carries (cleanup and report rely on them).
-    $defaults = @{ GitRisk = 'None'; GitKind = ''; GitParent = ''; IndividualApproval = $false; RootFilesOnly = $false
+    $defaults = @{ GitRisk = 'None'; GitKind = ''; GitParent = ''; GitState = ''; IndividualApproval = $false; RootFilesOnly = $false
                    Exclude = @(); ExcludeDirs = @(); FileList = @() }
     foreach ($k in $defaults.Keys) { if (-not $Data.ContainsKey($k)) { $Data[$k] = $defaults[$k] } }
     $Data.Id = $script:nextId
@@ -440,11 +440,11 @@ foreach ($raw in $CustomPath) {
         Add-PlanItem $base; continue
     }
 
-    # Git: the path itself (repo / worktree / submodule) or, for a folder such as a workspace, its
-    # immediate sub-folders. Files under '<repo>\.git\' that are read-only still count: the cleanup
-    # may clear ReadOnly there (approved custom git repos only).
+    # Git: the path itself (repo / worktree / submodule), the repo whose working tree contains it,
+    # and every repo/worktree nested below it at any depth. Read-only files under the '.git\' folder of
+    # the path and of each nested repo still count: the cleanup may clear ReadOnly there.
     $git = if (Test-Path -LiteralPath $full -PathType Container) { Get-GitSummary -Path $full } else { $null }
-    $roAllowed = if ($git -and $git.Kind -eq 'Repo') { Join-Path $full '.git' } else { '' }
+    $roAllowed = @(Get-GitDirPrefixes -Root $full -Summary $git | ForEach-Object { $_.TrimEnd('\') })
     if ($git -and $git.Note) { $notes.Add($git.Note) }
 
     $m = Measure-Target -Path $full -Include @('*') -MinAgeHours 0 -NoRecurse $false -ReadOnlyAllowedUnder $roAllowed -ExcludeDirs @($OutDir)
@@ -455,6 +455,7 @@ foreach ($raw in $CustomPath) {
         $base.GitKind = if ($git.Kind -in 'Repo', 'Worktree', 'Submodule') { $git.Kind } else { '' }
         $base.GitParent = $git.ParentRepo
         $base.GitRisk = $git.Risk
+        $base.GitState = $git.State
     }
 
     $files = @(Get-TargetFiles -Path $full)

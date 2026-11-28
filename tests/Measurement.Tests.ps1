@@ -68,3 +68,15 @@ Describe 'Measure-Target insight' {
         $m.SkipSummary | Should -Match 'Excluded folder \(current run\)'
     }
 }
+
+Describe 'Measure-Target with several ReadOnly-allowed folders' {
+    It 'counts read-only files under any of the given .git folders, and nothing else read-only' {
+        $ws = Join-Path $root 'ro-ws'
+        New-TestFile -Path (Join-Path $ws 'a\.git\p.pack') -Size 100 -Attributes ReadOnly | Out-Null
+        New-TestFile -Path (Join-Path $ws 'b\c\.git\p.pack') -Size 200 -Attributes ReadOnly | Out-Null
+        New-TestFile -Path (Join-Path $ws 'x\ro.txt') -Size 400 -Attributes ReadOnly | Out-Null
+        $m = Measure-Target -Path $ws -Include @('*') -MinAgeHours 0 -NoRecurse $false `
+            -ReadOnlyAllowedUnder @((Join-Path $ws 'a\.git'), (Join-Path $ws 'b\c\.git'))
+        $m.Bytes | Should -Be 300
+    }
+}

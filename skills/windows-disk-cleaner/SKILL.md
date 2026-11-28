@@ -188,7 +188,9 @@ files for deletion on your own.
 
 After the built-in items the analysis lists immediate sub-folders of every profile, `AppData\Local`
 and `AppData\Roaming` that are at least 1 GB and are not covered by any planned item (same path,
-ancestor or descendant), skipping protected folders and symlinks/junctions. They are in the report
+ancestor or descendant), skipping protected folders, user data roots (Documents, Pictures,
+Downloads, Desktop, OneDrive*, `source`, `repos`, ... are never measured or listed) and
+symlinks/junctions. They are in the report
 section "Big folders not covered (info only)" and in `plan.json` under `BigFolders`, **never** as plan
 items: they have no Id and nothing can approve them. Present them as information with the hint
 (e.g. `.cache` = often Hugging Face/pip/model caches, `.claude` = Claude Code sessions). If the user
@@ -357,17 +359,21 @@ Give the paths of `audit.csv`, `report.md` and `result.json`.
   stops Docker Desktop through its own CLI and runs `wsl --shutdown` (graceful, never killed), and
   restarts Docker Desktop afterwards if it was running before.
 - **Attributes are never changed, with one narrow, user-approved relaxation:** for an approved
-  custom item that is a git repo (a `.git` folder at its root), a file under `<root>\.git\` that is
-  ReadOnly and **not** System gets ReadOnly cleared right before its deletion (git pack/object files
-  are read-only), logged as `ClearReadOnly` in `audit.csv`; if the delete then fails, ReadOnly is put
-  back. Never anywhere else, never for System or Hidden handling, never outside the approved root,
+  custom item, a file under the `.git` folder of the item (when it is a repo) or of a repo nested in
+  it (the repos listed by the analysis, re-checked through `GitState`) that is ReadOnly and **not**
+  System gets ReadOnly cleared right before its deletion (git pack/object files are read-only),
+  logged as `ClearReadOnly` in `audit.csv`; if the delete then fails, ReadOnly is put back. Worktree
+  and submodule `.git` files hold no objects and get nothing. Never anywhere else, never for System or Hidden handling, never outside the approved root,
   never through symlinks/junctions, never for built-in items, never in `-DryRun` (logged `WouldClear`).
-- Custom items: the git state is re-checked right before deletion; a folder that now has work to lose
-  (or became/stopped being a repo) when the plan said otherwise is refused ("Git state changed since
-  the analysis"). After deletion, folders left empty inside the approved root are removed bottom-up
+- Custom items: the git state is re-checked right before deletion; any change to what would be lost
+  (`GitState`: more commits, edits, stash, ignored files, nested repos), or a folder that became/stopped
+  being a repo, is refused ("Git state changed since the analysis"), also when the plan already had a loss. After deletion, folders left empty inside the approved root are removed bottom-up
   (and the root itself, unless it is a user data root such as Downloads), never following
-  symlinks/junctions, each logged as `RemoveEmptyDir`. A deleted worktree is pruned from its parent repo
-  with `git -C <parent> worktree prune`, logged.
+  symlinks/junctions, each logged as `RemoveEmptyDir`. For a deleted worktree (the item itself, or a
+  worktree nested in it whose parent repo is outside), its own admin folder
+  (`<parent>\.git\worktrees\<name>`, the one whose `gitdir` points at it) is removed, logged as
+  `RemoveWorktreeAdmin`; never `git worktree prune`, which would also drop other worktrees that are
+  offline. A locked worktree's metadata is left alone.
 - `NativeCommand` items run only the catalog's command (`uv cache clean`, `npm cache clean --force`,
   `go clean -cache`, `go clean -modcache`, `pnpm store prune`) for the current user, after re-checking
   that the tool still reports the approved folder and that the folder is not protected or a
@@ -398,20 +404,24 @@ there and Windows services referencing it.
 
 Git-aware: when the custom path is a git repo or worktree (`.git` folder or file), the note starts
 with its state - kind (repo / worktree with its parent repo / submodule), current branch, uncommitted
-changes (`git status --porcelain`), commits on any local branch that no remote has
+changes (`git status --porcelain`), git-ignored files that no remote has (`--ignored`; regenerable
+entries such as `node_modules`, `.venv`, `dist`, `__pycache__`, `*.log` do not count), commits on any local branch that no remote has
 (`git rev-list --count --branches --not --remotes`), stash entries (repos only; a worktree's stash
 belongs to the parent repo, which is kept), remotes, and linked worktrees outside the folder.
 - Repo: clean + every branch pushed + no stash + a remote -> Attention, "recoverable from <remote>",
   `GitRisk = 'None'`.
-- Repo with uncommitted changes, unpushed commits, stash, no remote, linked worktrees elsewhere, or a
+- Repo with uncommitted changes, ignored files such as `.env` or a local database, unpushed commits, stash, no remote, linked worktrees elsewhere, or a
   state git could not read -> still Attention, note prefixed `WORK WILL BE LOST:`, `GitRisk = 'Loss'`.
 - Worktree: loss only for uncommitted changes or commits reachable only from a detached HEAD (its
   branches live in the parent repo); unpushed branch commits are reported as kept in the parent.
-- A folder that is not a repo (e.g. a workspace) gets its immediate sub-folders checked: the note says
-  how many repos it holds and which would lose work (`GitRisk = 'Loss'` when any would). No separate
-  items are created.
-Git is only read (`GIT_OPTIONAL_LOCKS=0`, discovery never climbs above the path). Plan fields:
-`GitRisk`, `GitKind` (`Repo`/`Worktree`/`Submodule`/empty), `GitParent`.
+- A folder inside a repo's working tree (Kind `InsideRepo`): loss when files under it have uncommitted
+  changes or ignored files that no remote has; otherwise the note names the repo.
+- Every repo/worktree nested below the path is checked, at any depth (e.g. `workspace\orgepo`, or a
+  vendored clone inside a repo): the note says how many it holds and which would lose work
+  (`GitRisk = 'Loss'` when any would). No separate items are created.
+Git is only read (`GIT_OPTIONAL_LOCKS=0`; discovery never climbs above the path, except one
+`rev-parse --show-toplevel` to find an enclosing repo), with UTF-8 output so non-ASCII paths work.
+Plan fields: `GitRisk`, `GitKind` (`Repo`/`Worktree`/`Submodule`/empty), `GitParent`, `GitState`.
 
 Never classify a folder as disposable by its name alone. If a custom path looks like an app's data
 folder, say so and recommend the app's own cleanup or uninstall.

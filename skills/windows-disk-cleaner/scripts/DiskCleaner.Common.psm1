@@ -259,8 +259,9 @@ function Get-SafeFiles {
     Skipped items are reported through the $Skipped list (path + reason + size).
       -SkipAttributeProtected  skip ReadOnly/System files exactly like the cleanup does, so an
                                estimate never counts what the cleanup will not delete.
-      -ReadOnlyAllowedUnder    folder whose ReadOnly (not System) files still count, because the
-                               cleanup may clear ReadOnly there (the .git folder of an approved repo).
+      -ReadOnlyAllowedUnder    folders whose ReadOnly (not System) files still count, because the
+                               cleanup may clear ReadOnly there (the .git folders of an approved
+                               repo and of the repos nested in it).
       -SkipHiddenSystem        silently ignore files that are both Hidden and System.
       -ExcludeDirs             folders that are never walked (e.g. the current run's folder).
     #>
@@ -271,7 +272,7 @@ function Get-SafeFiles {
         [double]$MinAgeHours = 0,
         [switch]$NoRecurse,
         [switch]$SkipAttributeProtected,
-        [string]$ReadOnlyAllowedUnder,
+        [string[]]$ReadOnlyAllowedUnder = @(),
         [switch]$SkipHiddenSystem,
         [string[]]$ExcludeDirs = @(),
         [System.Collections.Generic.List[object]]$Skipped
@@ -280,7 +281,7 @@ function Get-SafeFiles {
     $ic = [StringComparison]::OrdinalIgnoreCase
     $roSys = [IO.FileAttributes]::ReadOnly -bor [IO.FileAttributes]::System
     $hidSys = [IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::System
-    $roPrefix = if ($ReadOnlyAllowedUnder) { (ConvertTo-NormalPath $ReadOnlyAllowedUnder) + '\' } else { $null }
+    $roPrefixes = @($ReadOnlyAllowedUnder | Where-Object { $_ } | ForEach-Object { (ConvertTo-NormalPath $_) + '\' })
     $exDirs = @($ExcludeDirs | Where-Object { $_ } | ForEach-Object { ConvertTo-NormalPath $_ })
     $exclude = @($Exclude | Where-Object { $_ })
     $rootInfo = [System.IO.DirectoryInfo]::new($Root)
@@ -326,8 +327,10 @@ function Get-SafeFiles {
                     continue
                 }
                 if ($SkipAttributeProtected -and ($e.Attributes -band $roSys)) {
-                    $allowed = $roPrefix -and -not ($e.Attributes -band [IO.FileAttributes]::System) -and
-                               $e.FullName.StartsWith($roPrefix, $ic)
+                    $allowed = $false
+                    if (-not ($e.Attributes -band [IO.FileAttributes]::System)) {
+                        foreach ($rp in $roPrefixes) { if ($e.FullName.StartsWith($rp, $ic)) { $allowed = $true; break } }
+                    }
                     if (-not $allowed) {
                         if ($null -ne $Skipped) { $Skipped.Add([pscustomobject]@{ Path = $e.FullName; Reason = 'Read-only/system attribute (not altered)'; Size = [int64]$e.Length }) }
                         continue
@@ -355,7 +358,7 @@ function Get-TargetFiles {
         [double]$MinAgeHours = 0,
         [switch]$NoRecurse,
         [switch]$SkipAttributeProtected,
-        [string]$ReadOnlyAllowedUnder,
+        [string[]]$ReadOnlyAllowedUnder = @(),
         [switch]$SkipHiddenSystem,
         [string[]]$ExcludeDirs = @(),
         [System.Collections.Generic.List[object]]$Skipped
@@ -420,7 +423,7 @@ function Measure-Target {
         [string[]]$Exclude = @(),
         [double]$MinAgeHours = 0,
         [bool]$NoRecurse,
-        [string]$ReadOnlyAllowedUnder,
+        [string[]]$ReadOnlyAllowedUnder = @(),
         [string[]]$ExcludeDirs = @(),
         [switch]$SkipHiddenSystem,
         [switch]$Insight,
@@ -482,26 +485,63 @@ function Invoke-GitRead {
     # Read-only git call against one folder. Repository discovery cannot climb above $Repo
     # (GIT_CEILING_DIRECTORIES), optional locks are off so 'status' never rewrites the index,
     # and git never prompts. Returns @{ Code; Out (stdout lines); Err (stderr lines) } - stderr is kept
-    # apart so warnings (e.g. line-ending notices) never count as 'status' lines.
-    param([Parameter(Mandatory)][string]$Repo, [Parameter(Mandatory)][string[]]$GitArgs)
+    # apart so warnings (e.g. line-ending notices) never count as 'status' lines. Output is read as
+    # UTF-8 with paths unquoted, so non-ASCII paths compare correctly. -NoCeiling lets git climb to
+    # an enclosing repository (used only to find one).
+    param([Parameter(Mandatory)][string]$Repo, [Parameter(Mandatory)][string[]]$GitArgs, [switch]$NoCeiling)
     $ErrorActionPreference = 'Continue'
-    $vars = @{ GIT_OPTIONAL_LOCKS = '0'; GIT_TERMINAL_PROMPT = '0'; GIT_CEILING_DIRECTORIES = (Split-Path -Parent $Repo) }
+    $vars = @{ GIT_OPTIONAL_LOCKS = '0'; GIT_TERMINAL_PROMPT = '0'
+               GIT_CEILING_DIRECTORIES = $(if ($NoCeiling) { $null } else { Split-Path -Parent $Repo }) }
     $saved = @{}
     foreach ($k in $vars.Keys) {
         $saved[$k] = [Environment]::GetEnvironmentVariable($k, 'Process')
         [Environment]::SetEnvironmentVariable($k, $vars[$k], 'Process')
     }
+    $savedEnc = [Console]::OutputEncoding
     $out = [System.Collections.Generic.List[string]]::new()
     $err = [System.Collections.Generic.List[string]]::new()
     try {
-        & git -C $Repo @GitArgs 2>&1 | ForEach-Object {
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        & git -C $Repo -c core.quotePath=false @GitArgs 2>&1 | ForEach-Object {
             if ($_ -is [System.Management.Automation.ErrorRecord]) { $err.Add("$_") } elseif ("$_" -ne '') { $out.Add("$_") }
         }
         $code = $LASTEXITCODE
     } finally {
+        [Console]::OutputEncoding = $savedEnc
         foreach ($k in $vars.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k], 'Process') }
     }
     return [pscustomobject]@{ Code = $code; Out = @($out); Err = @($err) }
+}
+
+# Ignored entries that a build or package install recreates. Any other ignored file or folder
+# (.env, local databases, IDE settings, data folders) exists nowhere else and counts as loss.
+$script:RegenerableIgnored = @(
+    'node_modules', '.venv', 'venv', '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.tox',
+    'dist', 'build', 'out', 'target', 'bin', 'obj', '.next', '.nuxt', '.turbo', '.parcel-cache', '.svelte-kit',
+    '.gradle', 'coverage', '.nyc_output', '.cache', '.terraform', '*.pyc', '*.pyo', '*.log', '.DS_Store', 'Thumbs.db'
+)
+
+function Get-GitStatusSplit {
+    # Splits 'git status --porcelain --ignored' lines into changes and ignored entries that would be
+    # lost (regenerable ones left out). Optional -Under limits it to a sub-folder of the repo.
+    param([Parameter(Mandatory)][string]$Repo, [string]$Under = '', [switch]$NoCeiling)
+    # 'matching': list the entry that matches an ignore rule (e.g. 'src/__pycache__/'), never a parent
+    # folder just because everything in it is ignored.
+    $a = @('status', '--porcelain', '--ignored=matching')
+    if ($Under) { $a += @('--', $Under) }
+    $st = Invoke-GitRead $Repo $a -NoCeiling:$NoCeiling
+    $changes = @($st.Out | Where-Object { -not $_.StartsWith('!! ') })
+    $ignored = @($st.Out | Where-Object { $_.StartsWith('!! ') } | ForEach-Object { $_.Substring(3).Trim('"').TrimEnd('/') } |
+        Where-Object { $leaf = Split-Path -Leaf $_; -not @($script:RegenerableIgnored | Where-Object { $leaf -like $_ }).Count })
+    $err = if ($st.Code -ne 0) { "git status failed ($(@($st.Err) | Select-Object -Last 1))" } else { '' }
+    return [pscustomobject]@{ Changes = $changes; Ignored = $ignored; Error = $err }
+}
+
+function Format-IgnoredLoss {
+    param([string[]]$Ignored)
+    $list = (@($Ignored) | Select-Object -First 5) -join ', '
+    $more = if ($Ignored.Count -gt 5) { ", +$($Ignored.Count - 5) more" } else { '' }
+    return "$($Ignored.Count) git-ignored file(s)/folder(s) that no remote has ($list$more)"
 }
 
 function Get-GitInfo {
@@ -524,7 +564,7 @@ function Get-GitInfo {
     $ic = [StringComparison]::OrdinalIgnoreCase
     $i = [ordered]@{
         Path = $root; Kind = $(if ($isDir) { 'Repo' } else { 'Worktree' }); ParentRepo = ''; Branch = ''
-        Dirty = 0; Unpushed = 0; Stash = 0; Orphan = 0; Remotes = @(); RemoteUrl = ''; LinkedWorktrees = @()
+        Dirty = 0; Ignored = 0; IgnoredList = @(); Unpushed = 0; Stash = 0; Orphan = 0; Remotes = @(); RemoteUrl = ''; LinkedWorktrees = @()
         Error = ''; Risk = 'Loss'; Short = ''; Summary = ''
     }
     $toPath = { param($s) ConvertTo-NormalPath (([string]$s).Trim() -replace '/', '\') }
@@ -535,7 +575,7 @@ function Get-GitInfo {
     } else {
         $rp = Invoke-GitRead $root @('rev-parse', '--path-format=absolute', '--show-toplevel', '--git-dir', '--git-common-dir')
         if ($rp.Code -ne 0 -or $rp.Out.Count -lt 3) {
-            $i.Error = "git cannot read it ($(@($rp.Err)[-1]))"
+            $i.Error = "git cannot read it ($(@($rp.Err) | Select-Object -Last 1))"
         } elseif (-not (& $toPath $rp.Out[0]).Equals($root, $ic)) {
             $i.Error = "git resolves it to another repository ($(& $toPath $rp.Out[0]))"
         } else {
@@ -551,9 +591,11 @@ function Get-GitInfo {
             }
             $b = Invoke-GitRead $root @('symbolic-ref', '--short', '-q', 'HEAD')
             $i.Branch = if ($b.Code -eq 0 -and $b.Out.Count) { $b.Out[0].Trim() } else { 'detached HEAD' }
-            $st = Invoke-GitRead $root @('status', '--porcelain')
-            if ($st.Code -ne 0) { $i.Error = "git status failed ($(@($st.Err)[-1]))" }
-            $i.Dirty = $st.Out.Count
+            $st = Get-GitStatusSplit -Repo $root
+            if ($st.Error) { $i.Error = $st.Error }
+            $i.Dirty = $st.Changes.Count
+            $i.IgnoredList = $st.Ignored
+            $i.Ignored = $st.Ignored.Count
             $up = Invoke-GitRead $root @('rev-list', '--count', '--branches', '--not', '--remotes')
             if ($up.Code -eq 0 -and $up.Out.Count) { $i.Unpushed = [int]$up.Out[0] } elseif (-not $i.Error) { $i.Error = 'git rev-list failed' }
             $rm = Invoke-GitRead $root @('remote')
@@ -581,6 +623,7 @@ function Get-GitInfo {
         $loss.Add("git state could not be checked: $($i.Error); assume unsaved work")
     } else {
         if ($i.Dirty) { $loss.Add("$($i.Dirty) uncommitted change(s)") }
+        if ($i.Ignored) { $loss.Add((Format-IgnoredLoss $i.IgnoredList)) }
         if ($i.Kind -eq 'Worktree') {
             if ($i.Orphan) { $loss.Add("$($i.Orphan) commit(s) only on its detached HEAD") }
         } else {
@@ -602,41 +645,167 @@ function Get-GitInfo {
         $i.Summary = "WORK WILL BE LOST: $what - $($loss -join '; ')."
     } elseif ($i.Kind -eq 'Worktree') {
         $kept = if ($i.Unpushed) { " $($i.Unpushed) commit(s) not pushed yet stay in the parent repo." } else { '' }
-        $i.Summary = "$what - clean. Its branches and stash live in the parent repo, which is kept; 'git worktree prune' runs there after deletion.$kept"
+        $i.Summary = "$what - clean. Its branches and stash live in the parent repo, which is kept; only this worktree's metadata is removed there after deletion.$kept"
     } else {
         $i.Summary = "$what - clean, every local branch pushed, no stash - recoverable from $remote."
     }
     return [pscustomobject]$i
 }
 
+function Find-NestedGitFolders {
+    # Every folder below $Path (not $Path itself) that holds a '.git' folder or file, at any depth,
+    # including repos nested inside other repos. Never enters '.git' folders, symlinks/junctions or
+    # folders with reserved names; unreadable folders are skipped.
+    param([Parameter(Mandatory)][string]$Path)
+    $found = [System.Collections.Generic.List[string]]::new()
+    $stack = [System.Collections.Generic.Stack[string]]::new()
+    $stack.Push($Path)
+    while ($stack.Count) {
+        $dir = $stack.Pop()
+        try { $subs = @([IO.DirectoryInfo]::new($dir).EnumerateDirectories()) } catch { continue }
+        foreach ($d in $subs) {
+            if ($d.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            if ($d.Name -eq '.git' -or (Test-UnsafeFileName $d.Name)) { continue }
+            if (Test-Path -LiteralPath (Join-Path $d.FullName '.git')) { $found.Add($d.FullName) }
+            $stack.Push($d.FullName)
+        }
+    }
+    return @($found | Sort-Object)
+}
+
+function Get-EnclosingRepo {
+    # Top folder of the git working tree that contains $Path, or '' when there is none.
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not (Get-Command git -CommandType Application -ErrorAction SilentlyContinue)) { return '' }
+    $r = Invoke-GitRead $Path @('rev-parse', '--show-toplevel') -NoCeiling
+    if ($r.Code -ne 0 -or -not $r.Out.Count) { return '' }
+    return ConvertTo-NormalPath (([string]$r.Out[0]).Trim() -replace '/', '\')
+}
+
 function Get-GitSummary {
     <#
-    Git view of a custom path: the path itself when it is a repo/worktree, otherwise its
-    immediate sub-folders that are (e.g. a workspace folder). Returns
-    @{ Kind = Repo|Worktree|Submodule|Container|None; ParentRepo; Risk = None|Loss; Note; Children }.
+    Git view of a custom path. Looks at three things:
+      - the path itself when it is a repo / worktree / submodule;
+      - otherwise the repo whose working tree contains the path (Kind InsideRepo): only work under
+        the path counts (uncommitted changes, ignored files no remote has);
+      - every repo/worktree nested below the path, at any depth (Kind Container when the path
+        itself is not in git).
+    Returns @{ Kind = Repo|Worktree|Submodule|InsideRepo|Container|None; ParentRepo; Risk = None|Loss;
+    Note; Children; State }. State is a fingerprint of everything that would be lost: the cleanup
+    refuses an item whose State changed since the analysis.
     #>
     param([Parameter(Mandatory)][string]$Path)
-    $self = Get-GitInfo -Path $Path
+    $root = ConvertTo-NormalPath $Path
+    $self = Get-GitInfo -Path $root
+    $children = @(Find-NestedGitFolders $root | ForEach-Object { Get-GitInfo -Path $_ } | Where-Object { $_ })
+    $state = [System.Collections.Generic.List[string]]::new()
+    $kind = 'None'; $parent = ''; $risk = 'None'; $selfNote = ''
+
     if ($self) {
-        return [pscustomobject]@{ Kind = $self.Kind; ParentRepo = $self.ParentRepo; Risk = $self.Risk; Note = $self.Summary; Children = @() }
-    }
-    $children = @(Get-ChildItem -LiteralPath $Path -Directory -Force -ErrorAction SilentlyContinue |
-        Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and -not (Test-UnsafeFileName $_.Name) } |
-        ForEach-Object { Get-GitInfo -Path $_.FullName } | Where-Object { $_ })
-    if (-not $children.Count) {
-        return [pscustomobject]@{ Kind = 'None'; ParentRepo = ''; Risk = 'None'; Note = ''; Children = @() }
-    }
-    $lossy = @($children | Where-Object Risk -eq 'Loss')
-    if ($lossy.Count) {
-        $list = ($lossy | Select-Object -First 10 | ForEach-Object { "$(Split-Path -Leaf $_.Path) ($($_.Short))" }) -join '; '
-        $more = if ($lossy.Count -gt 10) { "; +$($lossy.Count - 10) more" } else { '' }
-        $note = "WORK WILL BE LOST: contains $($children.Count) git repo(s)/worktree(s); $($lossy.Count) would lose work: $list$more."
-        $risk = 'Loss'
+        $kind = $self.Kind; $parent = $self.ParentRepo; $risk = $self.Risk; $selfNote = $self.Summary
+        $state.Add("self|$($self.Kind)|$($self.Short)")
     } else {
-        $note = "Contains $($children.Count) git repo(s)/worktree(s), all clean and pushed."
-        $risk = 'None'
+        $top = Get-EnclosingRepo $root
+        if ($top -and -not $top.Equals($root, [StringComparison]::OrdinalIgnoreCase)) {
+            $kind = 'InsideRepo'; $parent = $top
+            $st = Get-GitStatusSplit -Repo $top -Under $root
+            $loss = [System.Collections.Generic.List[string]]::new()
+            if ($st.Error) { $loss.Add("git state could not be checked: $($st.Error); assume unsaved work") }
+            if ($st.Changes.Count) { $loss.Add("$($st.Changes.Count) uncommitted change(s) under it") }
+            if ($st.Ignored.Count) { $loss.Add((Format-IgnoredLoss $st.Ignored)) }
+            $state.Add("inside|$top|$($loss -join ', ')")
+            if ($loss.Count) {
+                $risk = 'Loss'
+                $selfNote = "WORK WILL BE LOST: folder inside git repo $top - $($loss -join '; ')."
+            } else {
+                $selfNote = "Folder inside git repo $top; every file under it is committed (recoverable with git checkout) and no ignored file would be lost."
+            }
+        }
     }
-    return [pscustomobject]@{ Kind = 'Container'; ParentRepo = ''; Risk = $risk; Note = $note; Children = $children }
+
+    $childNote = ''
+    if ($children.Count) {
+        if ($kind -eq 'None') { $kind = 'Container' }
+        $rel = { param($c) $c.Path.Substring($root.Length).TrimStart('\') }
+        foreach ($c in $children) { $state.Add("child|$(& $rel $c)|$($c.Kind)|$($c.Short)") }
+        $lossy = @($children | Where-Object Risk -eq 'Loss')
+        $what = if ($kind -eq 'Container') { 'contains' } else { 'also contains nested' }
+        if ($lossy.Count) {
+            $risk = 'Loss'
+            $list = ($lossy | Select-Object -First 10 | ForEach-Object { "$(& $rel $_) ($($_.Short))" }) -join '; '
+            $more = if ($lossy.Count -gt 10) { "; +$($lossy.Count - 10) more" } else { '' }
+            $childNote = "WORK WILL BE LOST: $what $($children.Count) git repo(s)/worktree(s); $($lossy.Count) would lose work: $list$more."
+        } else {
+            $childNote = "$(if ($kind -eq 'Container') { 'Contains' } else { 'Also contains nested' }) $($children.Count) git repo(s)/worktree(s), all clean and pushed."
+        }
+    }
+
+    # The first sentence is what the cleanup prints as the warning, so a loss always comes first.
+    $parts = if ($childNote.StartsWith('WORK WILL BE LOST') -and -not $selfNote.StartsWith('WORK WILL BE LOST')) { @($childNote, $selfNote) } else { @($selfNote, $childNote) }
+    $note = (@($parts | Where-Object { $_ }) -join ' ')
+    return [pscustomobject]@{ Kind = $kind; ParentRepo = $parent; Risk = $risk; Note = $note; Children = $children; State = ($state -join "`n") }
+}
+
+function Remove-GitWorktreeAdmin {
+    <#
+    After an approved worktree folder is deleted, removes only that worktree's admin folder in its
+    parent repo ('<parent>\.git\worktrees\<name>', the one whose 'gitdir' points at the deleted
+    folder). Unlike 'git worktree prune' it never touches other worktrees, e.g. one on a drive that
+    is offline right now. Returns @{ Result = Done|WouldRun|Skipped|Refused; AdminDir; Reason }.
+    #>
+    param([Parameter(Mandatory)][string]$ParentRepo, [Parameter(Mandatory)][string]$WorktreePath, [switch]$DryRun)
+    $wt = ConvertTo-NormalPath $WorktreePath
+    $base = Join-Path (ConvertTo-NormalPath $ParentRepo) '.git\worktrees'
+    $res = { param($r, $d, $why) [pscustomobject]@{ Result = $r; AdminDir = $d; Reason = $why } }
+    if (Test-Path -LiteralPath $wt) { return & $res 'Refused' '' 'the worktree folder still exists' }
+    if (-not (Test-Path -LiteralPath $base -PathType Container) -or (Test-ReparseInChain $base)) {
+        return & $res 'Skipped' '' 'parent repo has no worktree admin folder'
+    }
+    $target = "$wt\.git"
+    foreach ($d in [IO.DirectoryInfo]::new($base).EnumerateDirectories()) {
+        if ($d.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+        $gd = Join-Path $d.FullName 'gitdir'
+        if (-not (Test-Path -LiteralPath $gd -PathType Leaf)) { continue }
+        $points = ConvertTo-NormalPath (([IO.File]::ReadAllText($gd)).Trim() -replace '/', '\')
+        if (-not $points.Equals($target, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if (Test-Path -LiteralPath (Join-Path $d.FullName 'locked')) { return & $res 'Skipped' $d.FullName 'worktree is locked' }
+        if ($DryRun) { return & $res 'WouldRun' $d.FullName 'after the worktree folder is deleted' }
+        try {
+            Remove-Item -LiteralPath $d.FullName -Recurse -Force -ErrorAction Stop
+            return & $res 'Done' $d.FullName ''
+        } catch { return & $res 'Error' $d.FullName "$($_.Exception.Message)" }
+    }
+    return & $res 'Skipped' '' 'no admin folder points at this worktree'
+}
+
+function Get-GitDirPrefixes {
+    <#
+    '<repo>\.git\' folders under which the cleanup may clear ReadOnly for an approved custom item:
+    the item's own when it is a repo, plus every nested child repo from Get-GitSummary. Each must be
+    a real folder strictly under $Root, reached through no symlink/junction. Worktrees and
+    submodules ('.git' file) hold no objects of their own and are left out.
+    #>
+    param([Parameter(Mandatory)][string]$Root, $Summary)
+    if (-not $Summary) { return }
+    $r = ConvertTo-NormalPath $Root
+    $repos = @()
+    if ($Summary.Kind -eq 'Repo') { $repos += $r }
+    $repos += @($Summary.Children | Where-Object { $_.Kind -eq 'Repo' } | ForEach-Object Path)
+    foreach ($repo in $repos) {
+        $g = Join-Path (ConvertTo-NormalPath $repo) '.git'
+        if (-not (Test-PathUnder $g $r) -or $g.Equals($r, [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if (-not (Test-Path -LiteralPath $g -PathType Container) -or (Test-ReparseInChain $g)) { continue }
+        "$g\"
+    }
+}
+
+function Get-ChildWorktreesOutside {
+    # Worktrees nested under $Root whose parent repo is outside it: after the folder is deleted,
+    # their admin folder in that parent repo is removed (Remove-GitWorktreeAdmin).
+    param([Parameter(Mandatory)][string]$Root, $Summary)
+    if (-not $Summary) { return }
+    $r = ConvertTo-NormalPath $Root
+    @($Summary.Children | Where-Object { $_.Kind -eq 'Worktree' -and $_.ParentRepo -and -not (Test-PathUnder $_.ParentRepo $r) })
 }
 
 # --------------------------------------------------------- native dev-cache tools
@@ -651,8 +820,9 @@ function Get-NativeToolPath {
 }
 
 function Invoke-NativeTool {
-    # Runs a CLI without a shell, stdin closed, output captured. Returns @{ Code; Out; TimedOut }.
-    # On timeout the process is left alone (never killed) and TimedOut is set.
+    # Runs a CLI without a shell, stdin closed, output captured as UTF-8. Returns
+    # @{ Code; Out (stdout lines); Err (stderr lines); TimedOut }. Stderr stays apart so a warning
+    # is never read as a result line. On timeout the process is left alone (never killed).
     param([Parameter(Mandatory)][string]$Exe, [string[]]$ToolArgs = @(), [int]$TimeoutSec = 60)
     $psi = [System.Diagnostics.ProcessStartInfo]::new($Exe)
     if ($psi.PSObject.Properties['ArgumentList']) {
@@ -665,18 +835,21 @@ function Invoke-NativeTool {
     $psi.RedirectStandardError = $true
     $psi.RedirectStandardInput = $true
     $psi.CreateNoWindow = $true
+    $utf8 = [Text.UTF8Encoding]::new($false)
+    $psi.StandardOutputEncoding = $utf8
+    $psi.StandardErrorEncoding = $utf8
     try { $p = [System.Diagnostics.Process]::Start($psi) } catch {
-        return [pscustomobject]@{ Code = -1; Out = @("$($_.Exception.Message)"); TimedOut = $false }
+        return [pscustomobject]@{ Code = -1; Out = @(); Err = @("$($_.Exception.Message)"); TimedOut = $false }
     }
     $p.StandardInput.Close()
     $so = $p.StandardOutput.ReadToEndAsync()
     $se = $p.StandardError.ReadToEndAsync()
     if (-not $p.WaitForExit($TimeoutSec * 1000)) {
-        return [pscustomobject]@{ Code = -1; Out = @("timed out after $TimeoutSec s (process left running)"); TimedOut = $true }
+        return [pscustomobject]@{ Code = -1; Out = @(); Err = @("timed out after $TimeoutSec s (process left running)"); TimedOut = $true }
     }
     $p.WaitForExit()
-    $lines = @(($so.Result + "`n" + $se.Result) -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    return [pscustomobject]@{ Code = $p.ExitCode; Out = $lines; TimedOut = $false }
+    $split = { param($s) @($s -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+    return [pscustomobject]@{ Code = $p.ExitCode; Out = (& $split $so.Result); Err = (& $split $se.Result); TimedOut = $false }
 }
 
 function Resolve-NativeCacheTarget {
@@ -717,9 +890,10 @@ function Resolve-NativeCacheTarget {
 # module function. Per-entry checks: stays under the approved root, no symlink/junction, no
 # reserved name, not in an excluded folder, matches Include and no Exclude, old enough, not
 # read-only/system; files in use or denied are skipped, never forced.
-# Only attribute change anywhere in the skill: when $Ctx.GitDirPrefix is set (the '<root>\.git\'
-# folder of an approved custom git repo, under the approved root), a ReadOnly file under that
-# prefix that is NOT System gets ReadOnly cleared right before deletion, logged 'ClearReadOnly'.
+# Only attribute change anywhere in the skill: $Ctx.GitDirPrefix lists the '.git\' folders of an
+# approved custom item (its own and those of the repos nested in it). Any prefix that is not under
+# the approved root is dropped. A ReadOnly file under one of them that is NOT System gets ReadOnly
+# cleared right before deletion, logged 'ClearReadOnly'.
 # If the delete then fails, ReadOnly is put back.
 $script:UnitWork = {
     param($Unit, $Ctx)
@@ -730,8 +904,8 @@ $script:UnitWork = {
     $sys = [IO.FileAttributes]::System
     $hidSys = [IO.FileAttributes]::Hidden -bor $sys
     $exDirs = @($Ctx['ExcludeDirs'] | Where-Object { $_ } | ForEach-Object { ([string]$_).TrimEnd('\') })
-    $gitPrefix = [string]$Ctx['GitDirPrefix']
-    if ($gitPrefix -and -not $gitPrefix.StartsWith($Ctx.RootPrefix, $ic)) { $gitPrefix = '' }   # never outside the root
+    $gitPrefixes = @(@($Ctx['GitDirPrefix']) | ForEach-Object { [string]$_ } |
+        Where-Object { $_ -and $_.EndsWith('\') -and $_.StartsWith($Ctx.RootPrefix, $ic) })   # never outside the root
     $log = {
         param($path, $size, $action, $result, $reason)
         $q = { param($s) '"' + ([string]$s).Replace('"', '""') + '"' }
@@ -749,7 +923,10 @@ $script:UnitWork = {
         if ($f.LastWriteTime -gt $Ctx.Cutoff) { & $skip $f.FullName 0 "Newer than $($Ctx.MinAgeHours) h"; return }
         $cleared = $false
         if ($f.Attributes -band ($ro -bor $sys)) {
-            $gitOk = $gitPrefix -and -not ($f.Attributes -band $sys) -and $f.FullName.StartsWith($gitPrefix, $ic)
+            $gitOk = $false
+            if (-not ($f.Attributes -band $sys)) {
+                foreach ($gp in $gitPrefixes) { if ($f.FullName.StartsWith($gp, $ic)) { $gitOk = $true; break } }
+            }
             if (-not $gitOk) { & $skip $f.FullName $f.Length 'Read-only/system attribute (not altered)'; return }
             if ($Ctx['DryRun']) {
                 & $log $f.FullName $f.Length 'ClearReadOnly' 'WouldClear' 'Read-only file under the approved repo .git folder'
@@ -922,7 +1099,7 @@ function Get-BigFolderHint {
 function Get-UncoveredBigFolders {
     <#
     Info only, never actionable. Immediate sub-folders of $Parents that are at least $MinBytes,
-    are not protected (Critical), are not symlinks/junctions and are not already covered by a
+    are not protected (Critical) nor a user data root (Documents, OneDrive, ...), are not symlinks/junctions and are not already covered by a
     planned item (same path, ancestor or descendant of one). Returns Path, Bytes, Files, Hint.
     #>
     param(
@@ -936,7 +1113,9 @@ function Get-UncoveredBigFolders {
         foreach ($d in Get-ChildItem -LiteralPath $parent -Directory -Force -ErrorAction SilentlyContinue) {
             if ($d.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
             if (Test-UnsafeFileName $d.Name) { continue }
-            if ((Get-PathProtection $d.FullName).Level -eq 'Critical') { continue }
+            # Protected locations and user data roots (Documents, OneDrive, repos, ...) are never measured
+            # or listed. Other folders directly in the profile (.cache, .claude) still are.
+            if ((Get-PathProtection $d.FullName).Level -eq 'Critical' -or (Test-IsPersonalRoot $d.FullName)) { continue }
             $hit = $false
             foreach ($c in $cov) { if ((Test-PathUnder $c $d.FullName) -or (Test-PathUnder $d.FullName $c)) { $hit = $true; break } }
             if ($hit) { continue }

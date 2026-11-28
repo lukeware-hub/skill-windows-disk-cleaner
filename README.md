@@ -156,17 +156,17 @@ When the folder is a **git repository or worktree**, the survey also reads its g
 
 For a **worktree**, branches and stash live in the parent repository, which is kept, so only uncommitted changes and detached-HEAD-only commits count as loss. For a **repository**, every item above counts. If git is missing or its state cannot be read, the folder is treated as a loss.
 
-If anything would be lost, the note starts with **`WORK WILL BE LOST:`**, the plan item gets `GitRisk = 'Loss'`, the estimate prints `GIT_LOSS=<ids>`, and it can only be approved alone, by name, never in a batch. A clean folder whose commits all exist on a remote gets `GitRisk = 'None'` and the note says it can be cloned again. When the folder is not a repository but contains repositories (for example a `workspace` folder), the note summarizes how many of them would lose work. Right before deletion the cleanup reads the git state again (`GitRecheck` in `audit.csv`).
+If anything would be lost, the note starts with **`WORK WILL BE LOST:`**, the plan item gets `GitRisk = 'Loss'`, the estimate prints `GIT_LOSS=<ids>`, and it can only be approved alone, by name, never in a batch. A clean folder whose commits all exist on a remote gets `GitRisk = 'None'` and the note says it can be cloned again. Repositories nested at any depth (for example in a `workspace` folder) are checked too, and the note summarizes how many of them would lose work. A folder inside a repository counts uncommitted or git-ignored files under it. Git-ignored files that no remote has (such as `.env` or a local database) count as loss; regenerable ones such as `node_modules` do not. Right before deletion the cleanup reads the git state again (`GitRecheck` in `audit.csv`).
 
 When an approved git item is deleted:
 
-- Read-only files **inside that folder's own `.git`** (git object and pack files) get the read-only attribute cleared right before deletion, so no residue is left. Each one is logged as `ClearReadOnly` in `audit.csv`. This is the only place where the skill changes an attribute. Repositories nested deeper (for example the repos inside an approved `workspace` folder) are not covered: their read-only `.git` files are skipped and stay as residue; approve each repo as its own custom path to remove it completely.
+- Read-only files **inside the `.git` folder** of that folder and of every repository nested in it (for example the repos inside an approved `workspace` folder; git object and pack files are read-only) get the read-only attribute cleared right before deletion, so no residue is left. Each one is logged as `ClearReadOnly` in `audit.csv`. This is the only place where the skill changes an attribute: never for System files, never outside the approved folder, and only for the repositories the analysis listed (the cleanup refuses the item if they changed).
 - Empty sub-folders are removed bottom-up (logged as `RemoveEmptyDir`), and the folder itself if it ends empty, unless it is a personal folder (such as Documents or Downloads) or a protected location.
-- For a worktree, `git worktree prune` runs in the parent repository, so git forgets the deleted worktree.
+- For a worktree (the folder itself, or a worktree nested in it whose repository is elsewhere), only its own metadata folder in the parent repository is removed, so git forgets the deleted worktree. Other worktrees (for example one on a drive that is unplugged) are never touched, and a locked worktree is left alone.
 
 ## Big folders not covered (info only)
 
-At the end of the survey, the report lists every folder of at least 1 GB directly under each profile, `AppData\Local` and `AppData\Roaming` that no item covers, with its size and a hint for well-known names (for example `.cache` often holds model and package caches; `.claude` holds Claude Code sessions). These rows have no Id and are never deleted: use them to decide what to look at next. Skip this step, which can be slow, with `-SkipBigFolders`.
+At the end of the survey, the report lists every folder of at least 1 GB directly under each profile, `AppData\Local` and `AppData\Roaming` that no item covers, with its size (your data folders, such as Documents, Pictures, Downloads, Desktop, OneDrive, `source` and `repos`, are never measured or listed) and a hint for well-known names (for example `.cache` often holds model and package caches; `.claude` holds Claude Code sessions). These rows have no Id and are never deleted: use them to decide what to look at next. Skip this step, which can be slow, with `-SkipBigFolders`.
 
 ## Docker Desktop and WSL
 
@@ -242,7 +242,7 @@ Added in 0.3.0:
 - Plan item fields (every item): `GitRisk` (`None`/`Loss`), `GitKind` (`Repo`/`Worktree`/`Submodule`/empty), `GitParent`, `IndividualApproval`, `RootFilesOnly`, `Exclude`, `ExcludeDirs`, `FileList`. `NativeCommand` items also carry `Tool`, `Command`, `MeasurePath`; `DOCKER-DISKCAP` carries `VhdType`, `VhdMaxBytes`.
 - Plan top level: `BigFolders` (info only, outside `Items`, no Id).
 - Estimate output: `GIT_LOSS=<ids>`.
-- `audit.csv` actions: `ClearReadOnly` (`Done`/`WouldClear`), `RemoveEmptyDir`, `git worktree prune` (`Done`/`Error`/`WouldRun`), `NativeCommand: <cmd>`, `GitRecheck`; results `Superseded` and `InfoOnly`.
+- `audit.csv` actions: `ClearReadOnly` (`Done`/`WouldClear`), `RemoveEmptyDir`, `RemoveWorktreeAdmin` (`Done`/`Skipped`/`Error`/`WouldRun`), `NativeCommand: <cmd>`, `GitRecheck`; results `Superseded` and `InfoOnly`.
 - Catalog fields (`DiskCleaner.Targets.ps1`): `Scope='Current'`, `Insight`, `AllowPersonal`, `RootFilesOnly`, `Exclude`, `IndividualApproval`, `Tool`, `PathArgs`, `CleanArgs`, `MeasureSub`.
 
 ## Testing

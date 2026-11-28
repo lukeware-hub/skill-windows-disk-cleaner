@@ -92,3 +92,26 @@ Describe 'Get-NativeToolPath' {
         Get-NativeToolPath 'uv' | Should -BeNullOrEmpty
     }
 }
+
+Describe 'Invoke-NativeTool output' {
+    It 'keeps stderr apart from stdout so a warning is never read as the cache path' {
+        $cmd = Join-Path $root 'warn.cmd'
+        Set-Content -LiteralPath $cmd -Value "@echo C:\some\cache`r`n@echo npm warn config something 1>&2" -Encoding ascii
+        $r = Invoke-NativeTool -Exe $cmd
+        $r.Code | Should -Be 0
+        @($r.Out)[-1] | Should -Be 'C:\some\cache'
+        $r.Err -join ' ' | Should -Match 'npm warn'
+    }
+
+    It 'decodes UTF-8 output (non-ASCII path)' {
+        $git = Get-NativeToolPath git
+        $p = Join-Path $root 'ação-ü'
+        git init -q $p | Out-Null
+        $saved = [Console]::OutputEncoding
+        try {
+            [Console]::OutputEncoding = [Text.Encoding]::GetEncoding(850)
+            $r = Invoke-NativeTool -Exe $git -ToolArgs @('-C', $p, 'rev-parse', '--show-toplevel')
+        } finally { [Console]::OutputEncoding = $saved }
+        (@($r.Out)[-1] -replace '/', '\') | Should -Be $p
+    }
+}

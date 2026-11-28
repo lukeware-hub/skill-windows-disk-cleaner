@@ -18,9 +18,9 @@
         never forced (no ownership changes, no process kills). Attributes are never changed,
         except ReadOnly (never System) on files under '<root>\.git\' of an approved custom git
         repo, cleared right before deletion and logged as 'ClearReadOnly'.
-      * Custom items: the git state is re-checked first (a repo that now has work to lose is
-        refused), empty folders left inside the approved root are removed afterwards, and a
-        deleted worktree is pruned from its parent repo ('git worktree prune').
+      * Custom items: the git state is re-checked first (any change to what would be lost since
+        the analysis is refused), empty folders left inside the approved root are removed
+        afterwards, and only a deleted worktree's own admin folder is removed from its parent repo.
       * NativeCommand items run the tool's own clean command (uv, npm, go, pnpm) taken from the
         catalog, never from plan.json, after re-checking that the cache folder is unchanged.
       * Aborts the whole run on unexpected behaviour (a path escaping its root, or
@@ -220,22 +220,29 @@ foreach ($item in $selected) {
             $isLeaf = Test-Path -LiteralPath $root -PathType Leaf
             $isCustom = $item.Source -eq 'Custom'
 
-            # Custom items: re-check git now. Work that appeared since the analysis (new commits, edits,
-            # stash) was not part of what the user approved, so the item is refused.
-            $gitPrefix = ''
+            # Custom items: re-check git now. Any change to what would be lost since the analysis (new
+            # commits, edits, stash, ignored files, nested repos) was not part of what the user approved,
+            # so the item is refused - also when it already had a loss that has since grown.
+            $gitPrefix = @()
+            $worktrees = @()
             if ($isCustom -and -not $isLeaf) {
                 $g = Get-GitSummary -Path $root
                 $planKind = if ($item.GitKind) { [string]$item.GitKind } else { '' }
                 $nowKind = if ($g.Kind -in 'Repo', 'Worktree', 'Submodule') { $g.Kind } else { '' }
-                if (($g.Risk -eq 'Loss' -and $item.GitRisk -ne 'Loss') -or $nowKind -ne $planKind) {
+                $planState = if ($item.PSObject.Properties['GitState'] -and $item.GitState) { [string]$item.GitState } else { '' }
+                if (($g.Risk -eq 'Loss' -and $item.GitRisk -ne 'Loss') -or $nowKind -ne $planKind -or $g.State -ne $planState) {
                     $r.Status = 'Refused'; $r.Detail = "Git state changed since the analysis: $($g.Note) Re-run the analysis and ask the user again."
                     Write-ItemAudit $item $r 'GitRecheck'
                     break
                 }
-                if ($nowKind -eq 'Repo') {
-                    $gitDir = Join-Path $root '.git'
-                    if ((Test-Path -LiteralPath $gitDir -PathType Container) -and -not (Test-ReparseInChain $gitDir)) { $gitPrefix = "$gitDir\" }
+                # ReadOnly may be cleared under the .git folder of the item and of every nested repo; the
+                # check above already made sure these are exactly the repos the user approved.
+                $gitPrefix = @(Get-GitDirPrefixes -Root $root -Summary $g)
+                # Worktrees whose metadata must go: the item itself, and nested worktrees of repos outside it.
+                if ($item.GitKind -eq 'Worktree' -and $item.GitParent) {
+                    $worktrees += [pscustomobject]@{ Path = $root; ParentRepo = [string]$item.GitParent }
                 }
+                $worktrees += @(Get-ChildWorktreesOutside -Root $root -Summary $g | ForEach-Object { [pscustomobject]@{ Path = $_.Path; ParentRepo = $_.ParentRepo } })
             }
 
             # The root passed the protection check above, which also refuses any root that contains a
@@ -301,18 +308,19 @@ foreach ($item in $selected) {
                         -Action 'RemoveEmptyDir' -Result $e.Result -Reason $e.Reason
                 }
             }
-            # A deleted worktree leaves metadata in its parent repo: prune it there.
-            if ($isCustom -and $item.GitKind -eq 'Worktree' -and $item.GitParent) {
-                $parent = [string]$item.GitParent
+            # A deleted worktree leaves metadata in its parent repo: remove only that worktree's admin
+            # folder (never 'git worktree prune', which would also drop other worktrees that are offline).
+            # Remove-GitWorktreeAdmin refuses while the worktree folder still exists.
+            foreach ($wt in $worktrees) {
                 if ($DryRun) {
-                    Write-AuditLog -Writer $audit -Phase $mode -TargetId $item.Id -Path $parent -SizeBytes 0 -Risk $item.Risk `
-                        -Action 'git worktree prune' -Result 'WouldRun' -Reason 'after the worktree folder is deleted'
-                } elseif (Test-Path -LiteralPath (Join-Path $parent '.git') -PathType Container) {
-                    $o = & git -C $parent worktree prune 2>&1 | ForEach-Object { "$_" }
-                    $res = if ($LASTEXITCODE -eq 0) { 'Done' } else { 'Error' }
-                    Write-AuditLog -Writer $audit -Phase $mode -TargetId $item.Id -Path $parent -SizeBytes 0 -Risk $item.Risk `
-                        -Action 'git worktree prune' -Result $res -Reason (@($o) -join ' ')
-                    Write-Host "  git worktree prune in $parent`: $res"
+                    Write-AuditLog -Writer $audit -Phase $mode -TargetId $item.Id -Path $wt.ParentRepo -SizeBytes 0 -Risk $item.Risk `
+                        -Action 'RemoveWorktreeAdmin' -Result 'WouldRun' -Reason "after the worktree folder $($wt.Path) is deleted"
+                } else {
+                    $w = Remove-GitWorktreeAdmin -ParentRepo $wt.ParentRepo -WorktreePath $wt.Path
+                    $where = if ($w.AdminDir) { $w.AdminDir } else { $wt.ParentRepo }
+                    Write-AuditLog -Writer $audit -Phase $mode -TargetId $item.Id -Path $where -SizeBytes 0 -Risk $item.Risk `
+                        -Action 'RemoveWorktreeAdmin' -Result $w.Result -Reason $w.Reason
+                    Write-Host "  worktree metadata of $($wt.Path) in $($wt.ParentRepo)`: $($w.Result)$(if ($w.Reason) { " ($($w.Reason))" })"
                 }
             }
             $r.Status = 'Done'
@@ -335,7 +343,10 @@ foreach ($item in $selected) {
                 $after = if (Test-Path -LiteralPath $n.MeasurePath) { (Measure-Tree $n.MeasurePath).Bytes } else { [int64]0 }
                 $r.FreedBytes = [math]::Max([int64]0, $n.SizeBytes - $after)
                 $r.Status = if ($o.Code -eq 0) { 'Done' } else { 'Error' }
-                $r.Detail = "$($n.Command): exit $($o.Code). $(@($o.Out)[-1]) Size $(Format-Bytes $n.SizeBytes) -> $(Format-Bytes $after)."
+                # Last line of stdout on success, of stderr on failure; the other stream when that one is empty.
+                if ($o.Code -eq 0) { $first = @($o.Out); $second = @($o.Err) } else { $first = @($o.Err); $second = @($o.Out) }
+                $tail = if ($first.Count) { $first[-1] } elseif ($second.Count) { $second[-1] } else { '' }
+                $r.Detail = "$($n.Command): exit $($o.Code). $tail Size $(Format-Bytes $n.SizeBytes) -> $(Format-Bytes $after)."
             }
             Write-ItemAudit $item $r "NativeCommand: $(if ($n) { $n.Command } else { $item.Command })"
         }

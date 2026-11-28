@@ -2,7 +2,7 @@ BeforeAll {
     . (Join-Path $PSScriptRoot 'TestHelpers.ps1')
     Import-Module $CommonModule -Force
 
-    function New-Ctx([string]$Root, [string]$GitDirPrefix = '', [switch]$DryRun) {
+    function New-Ctx([string]$Root, [string[]]$GitDirPrefix = @(), [switch]$DryRun) {
         return @{
             RootPrefix = "$Root\"; Cutoff = (Get-Date); MinAgeHours = 0; Include = @('*'); Exclude = @()
             SkipHiddenSystem = $false; ExcludeDirs = @(); GitDirPrefix = $GitDirPrefix; DryRun = [bool]$DryRun
@@ -85,6 +85,54 @@ Describe 'ReadOnly clearing guards' {
         $log | Should -Match 'ClearReadOnly,WouldClear'
         $f = Get-Item -LiteralPath (Join-Path $repo '.git\objects\pack\p.pack') -Force
         $f.Attributes -band [IO.FileAttributes]::ReadOnly | Should -Be ([IO.FileAttributes]::ReadOnly)
+    }
+}
+
+Describe 'ReadOnly clearing in the child repos of an approved workspace' {
+    BeforeAll {
+        $base = New-TestRoot
+        $ws = Join-Path $base 'ws'
+        foreach ($c in 'one', 'org\two') {
+            New-TestFile -Path (Join-Path $ws "$c\.git\objects\pack\p.pack") -Size 400 -Attributes ReadOnly | Out-Null
+            New-TestFile -Path (Join-Path $ws "$c\.git\HEAD") -Size 20 | Out-Null
+            New-TestFile -Path (Join-Path $ws "$c\src\a.txt") -Size 10 | Out-Null
+        }
+        New-TestFile -Path (Join-Path $ws 'one\.git\sys.idx') -Size 50 -Attributes 'ReadOnly, System' | Out-Null
+        New-TestFile -Path (Join-Path $ws 'notes\ro.txt') -Size 30 -Attributes ReadOnly | Out-Null
+        New-TestFile -Path (Join-Path $base 'outside\.git\o.pack') -Size 9 -Attributes ReadOnly | Out-Null
+        $prefixes = @("$ws\one\.git\", "$ws\org\two\.git\", "$base\outside\.git\")
+        $results = Invoke-AllUnits $ws (New-Ctx $ws $prefixes)
+        $log = ($results | ForEach-Object { $_.Lines.ToString() }) -join ''
+    }
+    AfterAll { Remove-TestRoot $base }
+
+    It 'deletes the read-only pack files of every child repo' {
+        Test-Path -LiteralPath (Join-Path $ws 'one\.git\objects\pack\p.pack') | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $ws 'org\two\.git\objects\pack\p.pack') | Should -BeFalse
+        ([regex]::Matches($log, 'ClearReadOnly,Done')).Count | Should -Be 2
+    }
+
+    It 'never touches System files or read-only files outside a .git' {
+        (Get-Item -LiteralPath (Join-Path $ws 'one\.git\sys.idx') -Force).Attributes -band [IO.FileAttributes]::System |
+            Should -Be ([IO.FileAttributes]::System)
+        (Get-Item -LiteralPath (Join-Path $ws 'notes\ro.txt') -Force).Attributes -band [IO.FileAttributes]::ReadOnly |
+            Should -Be ([IO.FileAttributes]::ReadOnly)
+    }
+
+    It 'ignores a prefix outside the approved root' {
+        (Get-Item -LiteralPath (Join-Path $base 'outside\.git\o.pack') -Force).Attributes -band [IO.FileAttributes]::ReadOnly |
+            Should -Be ([IO.FileAttributes]::ReadOnly)
+    }
+
+    It 'only reports in dry-run' {
+        $b2 = New-TestRoot
+        $w2 = Join-Path $b2 'ws'
+        New-TestFile -Path (Join-Path $w2 'a\.git\p.pack') -Size 10 -Attributes ReadOnly | Out-Null
+        $r = Invoke-AllUnits $w2 (New-Ctx $w2 @("$w2\a\.git\") -DryRun)
+        (($r | ForEach-Object { $_.Lines.ToString() }) -join '') | Should -Match 'ClearReadOnly,WouldClear'
+        (Get-Item -LiteralPath (Join-Path $w2 'a\.git\p.pack') -Force).Attributes -band [IO.FileAttributes]::ReadOnly |
+            Should -Be ([IO.FileAttributes]::ReadOnly)
+        Remove-TestRoot $b2
     }
 }
 
