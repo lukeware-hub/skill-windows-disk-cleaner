@@ -125,3 +125,51 @@ Describe 'Built-in Files branch applies the allowlist restriction' {
         $item.SizeBytes | Should -Be 100
     }
 }
+
+Describe 'Non-admin analysis keeps unreadable WIN-* system folders as report-only rows' {
+    # Same harness as above (copied scripts, one fake WIN-* System item). Test-IsAdmin and Measure-Target
+    # are mocked: the measurement reports no files and a 'Not readable' skip, as an unelevated scan would.
+    BeforeAll {
+        $base = New-TestRoot
+        $fake = Join-Path $base 'Windows\Logs\Fake'
+        New-TestFile -Path (Join-Path $fake 'old.log') -Size 100 -AgeHours (24 * 40) | Out-Null
+        $copy = Join-Path $base 'scripts'
+        Copy-Item -LiteralPath $ScriptsDir -Destination $copy -Recurse
+        $catalog = "`$DiskCleanerTargets = @( @{ Key='WIN-FAKE'; Scope='System'; Category='Test'; Path='$fake'; MinAgeHours=0; Risk='Safe'; Note='Fake.' } )"
+        Set-Content -LiteralPath (Join-Path $copy 'DiskCleaner.Targets.ps1') -Value $catalog -Encoding UTF8
+
+        Import-Module (Join-Path $ScriptsDir 'DiskCleaner.Containers.psm1') -Force
+        Mock -ModuleName DiskCleaner.Common Get-DeletionAllowlist { @(New-AllowEntry -Path $fake -MinAgeHours 0) }.GetNewClosure()
+        Mock Import-Module { }
+        Mock Measure-Target {
+            [pscustomobject]@{ Bytes = [int64]0; Files = 0; Skipped = 1; SkipSummary = '1x Not readable: UnauthorizedAccessException'
+                               TopFiles = @(); TopDirs = @(); Newer = @() }
+        }
+        Reset-ProtectionCache
+
+        function Get-FakePlanItem([bool]$Admin) {
+            $script:adminFlag = $Admin
+            $run = Join-Path $base ("run-$Admin")
+            New-Item -ItemType Directory -Path $run | Out-Null
+            $null = & (Join-Path $copy 'Invoke-DiskAnalysis.ps1') -SkipContainers -SkipBigFolders -OutDir $run *>&1
+            return @((Get-Content -LiteralPath (Join-Path $run 'plan.json') -Raw | ConvertFrom-Json).Items | Where-Object Key -eq 'WIN-FAKE')
+        }
+    }
+    AfterAll {
+        Reset-ProtectionCache
+        Remove-TestRoot $base
+    }
+
+    It 'adds a ReportOnly Attention row when not elevated' {
+        Mock Test-IsAdmin { $false }
+        $items = Get-FakePlanItem $false
+        $items.Count | Should -Be 1
+        $items[0].Method | Should -Be 'ReportOnly'
+        $items[0].Risk | Should -Be 'Attention'
+        $items[0].Note | Should -BeLike '*Skipped: needs an elevated shell.'
+    }
+    It 'adds no item when elevated' {
+        Mock Test-IsAdmin { $true }
+        @(Get-FakePlanItem $true).Count | Should -Be 0
+    }
+}
