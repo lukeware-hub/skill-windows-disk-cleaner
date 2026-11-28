@@ -128,9 +128,52 @@ function Get-CriticalRoots {
     return $roots
 }
 
-function Get-DeletionAllowlist {
-    # The ONLY places under a critical root where file deletion may happen.
+function Get-StorePackageDenyList {
+    # System Store packages whose state is never touched (kept under the critical Packages root).
     return @(
+        'Microsoft.AAD.BrokerPlugin_*', 'Microsoft.Windows.ShellExperienceHost_*',
+        'Microsoft.Windows.StartMenuExperienceHost_*', 'Microsoft.Windows.CloudExperienceHost_*',
+        'Microsoft.WindowsStore_*', 'Microsoft.StorePurchaseApp_*', 'MicrosoftWindows.Client.*',
+        'Microsoft.Windows.Search_*', 'Microsoft.LockApp_*', 'Microsoft.AccountsControl_*',
+        'Microsoft.Windows.ContentDeliveryManager_*', 'windows.immersivecontrolpanel_*',
+        'Microsoft.Windows.SecHealthUI_*', 'Microsoft.SecHealthUI_*', 'Microsoft.Windows.Apprep.ChxApp_*'
+    )
+}
+
+function New-AllowEntry {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [string[]]$Include = @('*'), [string[]]$Exclude = @(), [double]$MinAgeHours = 0,
+        [bool]$NoRecurse = $false, [string[]]$DenySegment = @()
+    )
+    return [pscustomobject]@{
+        Path = $Path; Include = @($Include); Exclude = @($Exclude); MinAgeHours = $MinAgeHours
+        NoRecurse = $NoRecurse; DenySegment = @($DenySegment)
+    }
+}
+
+function Test-AllowEntryMatch {
+    # True when $Path equals or lives under the entry path. A '*' segment in the entry matches
+    # exactly one path segment (never a prefix) and only when that segment matches no DenySegment.
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)]$Entry)
+    $pathSeg = @((ConvertTo-NormalPath $Path).Split([char]92) | Where-Object { $_ -ne '' })
+    $entrySeg = @((ConvertTo-NormalPath $Entry.Path).Split([char]92) | Where-Object { $_ -ne '' })
+    if ($pathSeg.Count -lt $entrySeg.Count) { return $false }
+    $deny = @($Entry.DenySegment)
+    for ($i = 0; $i -lt $entrySeg.Count; $i++) {
+        if ($entrySeg[$i] -eq '*') {
+            foreach ($d in $deny) { if ($pathSeg[$i] -like $d) { return $false } }
+        } elseif (-not $pathSeg[$i].Equals($entrySeg[$i], [StringComparison]::OrdinalIgnoreCase)) {
+            return $false
+        }
+    }
+    return $true
+}
+
+function Get-DeletionAllowlist {
+    # The ONLY places under a critical root where file deletion may happen, each with the
+    # restriction the per-file gate enforces (Include/Exclude on file name, minimum age, depth).
+    $list = @(
         "$script:Sys\Temp",
         "$script:Sys\SoftwareDistribution\Download",
         "$script:Sys\Minidump",
@@ -141,7 +184,29 @@ function Get-DeletionAllowlist {
         "$script:ProgramData\Microsoft\Windows\WER\ReportArchive",
         "$script:ProgramData\Microsoft\Windows\WER\ReportQueue",
         "$script:ProgramData\Microsoft\Windows\WER\Temp"
-    )
+    ) | ForEach-Object { New-AllowEntry -Path $_ }
+
+    foreach ($t in @("$script:Sys\ServiceProfiles\LocalService\AppData\Local\Temp",
+                     "$script:Sys\ServiceProfiles\NetworkService\AppData\Local\Temp",
+                     "$script:Sys\System32\config\systemprofile\AppData\Local\Temp")) {
+        $list += New-AllowEntry -Path $t -MinAgeHours 24
+    }
+    foreach ($sub in @('WindowsUpdate', 'MoSetup', 'NetSetup', 'SIH', 'waasmedic', 'DPX', 'WinREAgent', 'PITR', 'SetupDiag')) {
+        $list += New-AllowEntry -Path "$script:Sys\Logs\$sub" -Include @('*.log', '*.etl', '*.txt', '*.cab') -MinAgeHours 720
+    }
+    $list += New-AllowEntry -Path "$script:Sys\Panther" -Include @('*.log', '*.etl', '*.txt') -Exclude @('*.xml') -MinAgeHours 720
+    $list += New-AllowEntry -Path "$script:Sys\INF" -Include @('setupapi.*.log') `
+        -Exclude @('setupapi.dev.log', 'setupapi.app.log', 'setupapi.setup.log', 'setupapi.offline.log') `
+        -MinAgeHours 720 -NoRecurse $true
+    $list += New-AllowEntry -Path "$script:Sys\Debug" -Include @('*.log', '*.bak') -MinAgeHours 720 -NoRecurse $true
+
+    foreach ($p in Get-UserProfiles) {
+        foreach ($sub in @('AC\INetCache', 'AC\Temp', 'TempState')) {
+            $list += New-AllowEntry -Path "$($p.FullName)\AppData\Local\Packages\*\$sub" -MinAgeHours 24 `
+                -DenySegment @(Get-StorePackageDenyList)
+        }
+    }
+    return $list
 }
 
 function Get-PersonalRoots {
@@ -161,7 +226,8 @@ function Get-PersonalRoots {
 
 function Get-PathProtection {
     <#
-    Returns @{ Level = 'Critical'|'Personal'|'None'; Reason = '...' } for a path.
+    Returns @{ Level = 'Critical'|'Personal'|'None'; Reason = '...'; Restriction = <entry>|$null } for a path.
+    Restriction is the matched allowlist entry (Include/Exclude/MinAgeHours/NoRecurse) when Level is None.
     Critical: under a critical root (and not in the allowlist), or an ancestor of one.
     Personal: inside a user data folder.
     #>
@@ -179,7 +245,8 @@ function Get-PathProtection {
     }
 
     $allowed = $false
-    foreach ($a in $script:Cache.Allowlist) { if (Test-PathUnder $p $a) { $allowed = $true; break } }
+    $restriction = $null
+    foreach ($a in $script:Cache.Allowlist) { if (Test-AllowEntryMatch -Path $p -Entry $a) { $allowed = $true; $restriction = $a; break } }
 
     foreach ($c in $script:Cache.Critical) {
         if (Test-PathUnder $p $c) {
@@ -200,7 +267,7 @@ function Get-PathProtection {
             return @{ Level = 'Personal'; Reason = "User data folder: $u" }
         }
     }
-    return @{ Level = 'None'; Reason = '' }
+    return @{ Level = 'None'; Reason = ''; Restriction = $restriction }
 }
 
 function Reset-ProtectionCache {

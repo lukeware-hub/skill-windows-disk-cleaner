@@ -109,3 +109,29 @@ Describe 'Test-UnsafeFileName' {
         Test-UnsafeFileName $N | Should -BeFalse
     }
 }
+
+Describe 'Allowlist restrictions' {
+    It 'allows TempState of a normal package with a restriction' {
+        $r = Get-PathProtection "$env:LOCALAPPDATA\Packages\Contoso.App_abc\TempState"
+        $r.Level | Should -Be 'None'; $r.Restriction | Should -Not -BeNullOrEmpty
+    }
+    It 'keeps <P> critical' -ForEach @(
+        @{ P = "$env:LOCALAPPDATA\Packages\Microsoft.AAD.BrokerPlugin_cw5n1h2txyewy\TempState" }
+        @{ P = "$env:LOCALAPPDATA\Packages\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\AC\INetCache" }
+        @{ P = "$env:LOCALAPPDATA\Packages\Contoso.App_abc\LocalCache" }
+        @{ P = "$env:LOCALAPPDATA\Packages\Contoso.App_abc" }
+        @{ P = "$env:LOCALAPPDATA\Packages\TempState" }
+        @{ P = "$env:LOCALAPPDATA\Packages\a\b\TempState" }
+        @{ P = "$env:SystemRoot\Logs\CBS2" }
+        @{ P = "$env:SystemRoot\Prefetch" }
+        @{ P = "$env:SystemRoot\System32\winevt\Logs" }
+    ) { (Get-PathProtection $P).Level | Should -Be 'Critical' }
+    It 'restricts INF to rotated setupapi logs' {
+        $x = (Get-PathProtection "$env:SystemRoot\INF").Restriction
+        $x.Include | Should -Be @('setupapi.*.log')
+        $x.Exclude | Should -Contain 'setupapi.dev.log'
+        $x.MinAgeHours | Should -Be 720; $x.NoRecurse | Should -BeTrue
+    }
+    It 'keeps the old entries unrestricted' { (Get-PathProtection "$env:SystemRoot\Temp\x").Restriction.Include | Should -Be @('*') }
+    It 'returns 15 package denylist wildcards' { @(Get-StorePackageDenyList).Count | Should -Be 15 }
+}
