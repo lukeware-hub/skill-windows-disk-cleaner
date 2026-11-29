@@ -186,10 +186,11 @@ $DiskCleanerTargets = @(
 
     # Native Disk Cleanup handlers (cleanmgr /sagerun), offered only when the handler key exists. All
     # approved CM-* items run together in one cleanmgr run; see DiskCleaner.CleanMgr.psm1.
-    @{ Key='CM-UPGLOGS'; Scope='System'; Category='Windows Update'; Path=''; Method='CleanMgr'; Handler='Windows Upgrade Log Files'; Risk='Safe'
-       Note='Windows upgrade log files, removed by the native Disk Cleanup handler "Windows Upgrade Log Files".' }
-    @{ Key='CM-SETUPTMP'; Scope='System'; Category='Windows temp'; Path=''; Method='CleanMgr'; Handler='Temporary Setup Files'; Risk='Safe'
-       Note='Files left by finished setup programs, removed by the native Disk Cleanup handler "Temporary Setup Files".' }
+    # 'Windows Upgrade Log Files' is not offered: it removes setup logs Windows uses to troubleshoot,
+    # with no age limit (fails the no-impact rule; WIN-LOGS / WIN-PANTHER cover them after 30 days).
+    # The handler key 'Temporary Setup Files' is setupcln.dll (Windows upgrade staging), not this item.
+    @{ Key='CM-SETUPTMP'; Scope='System'; Category='Windows temp'; Path=''; Method='CleanMgr'; Handler='Active Setup Temp Folders'; Risk='Safe'
+       Note='Files left in msdownld.tmp by setup programs that are no longer running, removed by the native Disk Cleanup handler "Active Setup Temp Folders" (shown as "Temporary Setup Files").' }
 
     # This skill's own run folders. The current run is never touched.
     @{ Key='SELF-RUNS'; Scope='Current'; Category='Disk cleaner logs'; Path="$env:LOCALAPPDATA\WindowsDiskCleaner\runs"; MinAgeHours=168; Risk='Safe'

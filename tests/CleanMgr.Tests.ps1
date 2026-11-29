@@ -8,7 +8,7 @@ BeforeAll {
     # (Start-CleanMgrProcess is mocked inside the module in every test that can reach it).
     $script:regBase = 'HKCU:\Software\wdc-tests-{0}' -f [guid]::NewGuid().ToString('N').Substring(0, 12)
     $script:keyRoot = Join-Path $regBase 'VolumeCaches'
-    $script:handlers = @('Windows Upgrade Log Files', 'Temporary Setup Files', 'DownloadsFolder')
+    $script:handlers = @('Fake Handler One', 'Active Setup Temp Folders', 'DownloadsFolder')
     $script:flag = 'StateFlags0651'
 
     function Reset-FakeVolumeCaches {
@@ -28,20 +28,22 @@ AfterAll {
 }
 
 Describe 'CleanMgr catalog items' {
-    It 'defines <Key> with handler <Handler>' -ForEach @(
-        @{ Key = 'CM-UPGLOGS'; Handler = 'Windows Upgrade Log Files'; Category = 'Windows Update' }
-        @{ Key = 'CM-SETUPTMP'; Handler = 'Temporary Setup Files'; Category = 'Windows temp' }
-    ) {
-        $t = @($DiskCleanerTargets | Where-Object Key -eq $Key)
+    It 'defines CM-SETUPTMP with the msdownld.tmp handler (Active Setup Temp Folders)' {
+        # 'Temporary Setup Files' is setupcln.dll (Windows upgrade staging), not this item.
+        $t = @($DiskCleanerTargets | Where-Object Key -eq 'CM-SETUPTMP')
         $t.Count | Should -Be 1
-        $t[0].Handler | Should -Be $Handler
+        $t[0].Handler | Should -Be 'Active Setup Temp Folders'
         $t[0].Method | Should -Be 'CleanMgr'
         $t[0].Scope | Should -Be 'System'
         $t[0].Risk | Should -Be 'Safe'
-        $t[0].Category | Should -Be $Category
+        $t[0].Category | Should -Be 'Windows temp'
+        $t[0].Note | Should -Match 'msdownld\.tmp'
     }
-    It 'has only the two CM-* keys' {
-        @($DiskCleanerTargets | Where-Object { $_.Key -like 'CM-*' -or $_.Method -eq 'CleanMgr' }).Count | Should -Be 2
+    It 'has only the CM-SETUPTMP key (CM-UPGLOGS fails the no-impact rule)' {
+        $cm = @($DiskCleanerTargets | Where-Object { $_.Key -like 'CM-*' -or $_.Method -eq 'CleanMgr' })
+        $cm.Count | Should -Be 1
+        $cm[0].Key | Should -Be 'CM-SETUPTMP'
+        @($DiskCleanerTargets | Where-Object { $_.Handler -in @('Windows Upgrade Log Files', 'Temporary Setup Files') }).Count | Should -Be 0
     }
 }
 
@@ -55,7 +57,7 @@ Describe 'CleanMgr module constants' {
 Describe 'Test-CleanMgrHandler and Get-CleanMgrForeignFlags' {
     BeforeEach { Reset-FakeVolumeCaches }
 
-    It 'finds an existing handler key' { Test-CleanMgrHandler -Handler 'Temporary Setup Files' -KeyRoot $keyRoot | Should -BeTrue }
+    It 'finds an existing handler key' { Test-CleanMgrHandler -Handler 'Active Setup Temp Folders' -KeyRoot $keyRoot | Should -BeTrue }
     It 'reports a missing handler key' { Test-CleanMgrHandler -Handler 'No Such Handler' -KeyRoot $keyRoot | Should -BeFalse }
     It 'refuses a handler name that leaves its key (<Name>)' -ForEach @(
         @{ Name = '..\VolumeCaches' }, @{ Name = 'Temporary Setup Files\..' }, @{ Name = 'Temp*' }, @{ Name = '' }
@@ -63,12 +65,16 @@ Describe 'Test-CleanMgrHandler and Get-CleanMgrForeignFlags' {
 
     It 'lists handlers outside the approved list that already carry the slot value' {
         New-ItemProperty -LiteralPath (Join-Path $keyRoot 'DownloadsFolder') -Name $flag -Value 2 -PropertyType DWord | Out-Null
-        New-ItemProperty -LiteralPath (Join-Path $keyRoot 'Temporary Setup Files') -Name $flag -Value 2 -PropertyType DWord | Out-Null
-        $f = @(Get-CleanMgrForeignFlags -Approved @('Temporary Setup Files') -KeyRoot $keyRoot)
+        New-ItemProperty -LiteralPath (Join-Path $keyRoot 'Active Setup Temp Folders') -Name $flag -Value 2 -PropertyType DWord | Out-Null
+        $f = @(Get-CleanMgrForeignFlags -Approved @('Active Setup Temp Folders') -KeyRoot $keyRoot)
         $f | Should -Be @('DownloadsFolder')
     }
     It 'returns nothing when no other handler carries the slot value' {
-        @(Get-CleanMgrForeignFlags -Approved @('Temporary Setup Files') -KeyRoot $keyRoot).Count | Should -Be 0
+        @(Get-CleanMgrForeignFlags -Approved @('Active Setup Temp Folders') -KeyRoot $keyRoot).Count | Should -Be 0
+    }
+    It 'throws when the key root cannot be listed (fails closed)' {
+        Mock -ModuleName DiskCleaner.CleanMgr Get-ChildItem { throw 'access denied' }
+        { Get-CleanMgrForeignFlags -Approved @('Active Setup Temp Folders') -KeyRoot $keyRoot } | Should -Throw
     }
 }
 
@@ -80,128 +86,248 @@ Describe 'Invoke-CleanMgrRun' {
         $rootRef = $keyRoot
         Mock -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess {
             $seenRef.Calls++
-            $seenRef.Upg = (Get-Item -LiteralPath (Join-Path $rootRef 'Windows Upgrade Log Files')).GetValue('StateFlags0651')
-            $seenRef.Setup = (Get-Item -LiteralPath (Join-Path $rootRef 'Temporary Setup Files')).GetValue('StateFlags0651')
+            $seenRef.Upg = (Get-Item -LiteralPath (Join-Path $rootRef 'Fake Handler One')).GetValue('StateFlags0651')
+            $seenRef.Setup = (Get-Item -LiteralPath (Join-Path $rootRef 'Active Setup Temp Folders')).GetValue('StateFlags0651')
             $seenRef.Downloads = (Get-Item -LiteralPath (Join-Path $rootRef 'DownloadsFolder')).GetValue('StateFlags0651')
             return 0
         }.GetNewClosure()
+        # The journal always lives in a test folder, never under the real data root.
+        $script:jdir = New-TestRoot
+        $script:journal = Join-Path $jdir 'cleanmgr-stateflags-journal.json'
+    }
+    AfterEach { Remove-TestRoot $jdir }
+
+    It 'refuses, writes nothing and never starts cleanmgr when the key root cannot be listed' {
+        Mock -ModuleName DiskCleaner.CleanMgr Get-ChildItem { throw 'access denied' }
+        $r = Invoke-CleanMgrRun -Handlers @('Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal
+        $r.Status | Should -Be 'Refused'
+        $r.Detail | Should -Match 'access denied'
+        Should -Invoke -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess -Times 0 -Exactly
+        Get-Flag 'Active Setup Temp Folders' | Should -BeNullOrEmpty
+        Test-Path -LiteralPath $journal | Should -BeFalse
+    }
+    It 'refuses when fewer sub-keys are read than the key root holds' {
+        $r0 = $keyRoot
+        Mock -ModuleName DiskCleaner.CleanMgr Get-ChildItem { @(Get-Item -LiteralPath (Join-Path $r0 'DownloadsFolder')) }.GetNewClosure()
+        $r = Invoke-CleanMgrRun -Handlers @('Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal
+        $r.Status | Should -Be 'Refused'
+        Should -Invoke -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess -Times 0 -Exactly
+        Get-Flag 'Active Setup Temp Folders' | Should -BeNullOrEmpty
+    }
+    It 'refuses when the values of a sub-key cannot be read' {
+        Mock -ModuleName DiskCleaner.CleanMgr Get-ChildItem {
+            foreach ($n in 'Fake Handler One', 'Active Setup Temp Folders', 'DownloadsFolder') {
+                $o = [pscustomobject]@{ PSChildName = $n }
+                $o | Add-Member -MemberType ScriptMethod -Name GetValueNames -Value { throw 'denied' }
+                $o
+            }
+        }
+        $r = Invoke-CleanMgrRun -Handlers @('Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal
+        $r.Status | Should -Be 'Refused'
+        Should -Invoke -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess -Times 0 -Exactly
+        Get-Flag 'Active Setup Temp Folders' | Should -BeNullOrEmpty
+    }
+
+    It 'journals the previous state during the run and removes the journal afterwards' {
+        New-ItemProperty -LiteralPath (Join-Path $keyRoot 'Active Setup Temp Folders') -Name $flag -Value 7 -PropertyType DWord | Out-Null
+        $jRef = @{ Text = $null }
+        $jPath = $journal
+        Mock -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess {
+            if (Test-Path -LiteralPath $jPath) { $jRef.Text = Get-Content -LiteralPath $jPath -Raw }
+            0
+        }.GetNewClosure()
+        $r = Invoke-CleanMgrRun -Handlers @('Fake Handler One', 'Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal
+        $r.Status | Should -Be 'Done'
+        $jRef.Text | Should -Not -BeNullOrEmpty
+        $j = $jRef.Text | ConvertFrom-Json
+        $e = @($j.Entries)
+        $e.Count | Should -Be 2
+        $s = @($e | Where-Object Handler -eq 'Active Setup Temp Folders')[0]
+        $s.Existed | Should -BeTrue
+        $s.Kind | Should -Be 'DWord'
+        $s.Data | Should -Be 7
+        @($e | Where-Object Handler -eq 'Fake Handler One')[0].Existed | Should -BeFalse
+        Test-Path -LiteralPath $journal | Should -BeFalse
+    }
+    It 'restores an orphaned journal first (prior value 7 back, created value removed), then runs' {
+        # State left by a run killed after the write: both values are 2, the journal holds what was there before.
+        New-ItemProperty -LiteralPath (Join-Path $keyRoot 'Active Setup Temp Folders') -Name $flag -Value 2 -PropertyType DWord | Out-Null
+        New-ItemProperty -LiteralPath (Join-Path $keyRoot 'Fake Handler One') -Name $flag -Value 2 -PropertyType DWord | Out-Null
+        @{ Slot = '0651'; Entries = @(
+                @{ Handler = 'Active Setup Temp Folders'; Existed = $true; Kind = 'DWord'; Data = 7 }
+                @{ Handler = 'Fake Handler One'; Existed = $false; Kind = $null; Data = $null }
+            ) } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $journal -Encoding UTF8
+        $dir = New-TestRoot
+        try {
+            $csv = Join-Path $dir 'audit.csv'
+            $w = New-AuditLog -Path $csv
+            try {
+                # Same handler again: the restored 7 must be recorded as its previous value, not the leftover 2.
+                $r = Invoke-CleanMgrRun -Handlers @('Active Setup Temp Folders', 'DownloadsFolder') -KeyRoot $keyRoot -JournalPath $journal -Audit $w
+            } finally { $w.Dispose() }
+            $orphan = @(Import-Csv -LiteralPath $csv | Where-Object { $_.Action -eq 'RegistryRestore' -and $_.Reason -match 'orphaned journal' })
+            $orphan.Count | Should -Be 2
+        } finally { Remove-TestRoot $dir }
+        $r.Status | Should -Be 'Done'
+        $seen.Setup | Should -Be 2
+        $seen.Upg | Should -BeNullOrEmpty
+        $seen.Downloads | Should -Be 2
+        Get-Flag 'Active Setup Temp Folders' | Should -Be 7
+        Get-Flag 'Fake Handler One' | Should -BeNullOrEmpty
+        Get-Flag 'DownloadsFolder' | Should -BeNullOrEmpty
+        Test-Path -LiteralPath $journal | Should -BeFalse
+    }
+    It 'reports an orphaned journal in dry-run without touching it or the registry' {
+        New-ItemProperty -LiteralPath (Join-Path $keyRoot 'Fake Handler One') -Name $flag -Value 2 -PropertyType DWord | Out-Null
+        @{ Slot = '0651'; Entries = @(@{ Handler = 'Fake Handler One'; Existed = $false; Kind = $null; Data = $null }) } |
+            ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $journal -Encoding UTF8
+        $before = Get-Content -LiteralPath $journal -Raw
+        $r = Invoke-CleanMgrRun -Handlers @('Fake Handler One') -KeyRoot $keyRoot -JournalPath $journal -DryRun
+        $r.Status | Should -Be 'DryRun'
+        $r.Detail | Should -Match 'orphaned journal'
+        Get-Content -LiteralPath $journal -Raw | Should -Be $before
+        Get-Flag 'Fake Handler One' | Should -Be 2
+        Should -Invoke -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess -Times 0 -Exactly
+    }
+    It 'refuses and keeps an orphaned journal it cannot use (<Case>)' -ForEach @(
+        @{ Case = 'bad handler name'; Text = '{"Slot":"0651","Entries":[{"Handler":"..\\x","Existed":false,"Kind":null,"Data":null}]}' }
+        @{ Case = 'not JSON'; Text = 'garbage{' }
+    ) {
+        New-ItemProperty -LiteralPath (Join-Path $keyRoot 'Fake Handler One') -Name $flag -Value 2 -PropertyType DWord | Out-Null
+        Set-Content -LiteralPath $journal -Value $Text -Encoding UTF8
+        $r = Invoke-CleanMgrRun -Handlers @('Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal
+        $r.Status | Should -Be 'Refused'
+        $r.Detail | Should -Match 'journal'
+        Test-Path -LiteralPath $journal | Should -BeTrue
+        Get-Flag 'Fake Handler One' | Should -Be 2
+        Get-Flag 'Active Setup Temp Folders' | Should -BeNullOrEmpty
+        Should -Invoke -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess -Times 0 -Exactly
+    }
+    It 'refuses before any registry write when the journal cannot be written' {
+        New-Item -ItemType Directory -Path $journal | Out-Null   # a folder where the file should go
+        $r = Invoke-CleanMgrRun -Handlers @('Fake Handler One', 'Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath (Join-Path $journal 'missing\j.json')
+        $r.Status | Should -Be 'Refused'
+        $r.Detail | Should -Match 'journal'
+        Get-Flag 'Fake Handler One' | Should -BeNullOrEmpty
+        Get-Flag 'Active Setup Temp Folders' | Should -BeNullOrEmpty
+        Should -Invoke -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess -Times 0 -Exactly
     }
 
     It 'sets DWORD 2 during the run and removes the values afterwards' {
-        $r = Invoke-CleanMgrRun -Handlers @('Windows Upgrade Log Files', 'Temporary Setup Files') -KeyRoot $keyRoot
+        $r = Invoke-CleanMgrRun -Handlers @('Fake Handler One', 'Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal
         $r.Status | Should -Be 'Done'
         $seen.Calls | Should -Be 1
         Should -Invoke -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess -Times 1 -Exactly -ParameterFilter { $Slot -eq '0651' }
         $seen.Upg | Should -Be 2
         $seen.Setup | Should -Be 2
         $seen.Downloads | Should -BeNullOrEmpty
-        Get-Flag 'Windows Upgrade Log Files' | Should -BeNullOrEmpty
-        Get-Flag 'Temporary Setup Files' | Should -BeNullOrEmpty
+        Get-Flag 'Fake Handler One' | Should -BeNullOrEmpty
+        Get-Flag 'Active Setup Temp Folders' | Should -BeNullOrEmpty
         $r.FreedBytes | Should -BeGreaterOrEqual 0
     }
     It 'writes the value as a DWORD' {
         $kindRef = @{}
         $rootRef = $keyRoot
         Mock -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess {
-            $kindRef.Kind = (Get-Item -LiteralPath (Join-Path $rootRef 'Temporary Setup Files')).GetValueKind('StateFlags0651')
+            $kindRef.Kind = (Get-Item -LiteralPath (Join-Path $rootRef 'Active Setup Temp Folders')).GetValueKind('StateFlags0651')
             0
         }.GetNewClosure()
-        $null = Invoke-CleanMgrRun -Handlers @('Temporary Setup Files') -KeyRoot $keyRoot
+        $null = Invoke-CleanMgrRun -Handlers @('Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal
         $kindRef.Kind | Should -Be ([Microsoft.Win32.RegistryValueKind]::DWord)
     }
     It 'restores a value that existed before the run' {
-        New-ItemProperty -LiteralPath (Join-Path $keyRoot 'Temporary Setup Files') -Name $flag -Value 7 -PropertyType DWord | Out-Null
-        $r = Invoke-CleanMgrRun -Handlers @('Windows Upgrade Log Files', 'Temporary Setup Files') -KeyRoot $keyRoot
+        New-ItemProperty -LiteralPath (Join-Path $keyRoot 'Active Setup Temp Folders') -Name $flag -Value 7 -PropertyType DWord | Out-Null
+        $r = Invoke-CleanMgrRun -Handlers @('Fake Handler One', 'Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal
         $r.Status | Should -Be 'Done'
         $seen.Setup | Should -Be 2
-        Get-Flag 'Temporary Setup Files' | Should -Be 7
-        (Get-Item -LiteralPath (Join-Path $keyRoot 'Temporary Setup Files')).GetValueKind($flag) | Should -Be ([Microsoft.Win32.RegistryValueKind]::DWord)
-        Get-Flag 'Windows Upgrade Log Files' | Should -BeNullOrEmpty
+        Get-Flag 'Active Setup Temp Folders' | Should -Be 7
+        (Get-Item -LiteralPath (Join-Path $keyRoot 'Active Setup Temp Folders')).GetValueKind($flag) | Should -Be ([Microsoft.Win32.RegistryValueKind]::DWord)
+        Get-Flag 'Fake Handler One' | Should -BeNullOrEmpty
     }
     It 'restores and removes the values when the process throws' {
-        New-ItemProperty -LiteralPath (Join-Path $keyRoot 'Temporary Setup Files') -Name $flag -Value 7 -PropertyType DWord | Out-Null
+        New-ItemProperty -LiteralPath (Join-Path $keyRoot 'Active Setup Temp Folders') -Name $flag -Value 7 -PropertyType DWord | Out-Null
         Mock -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess { throw 'boom' }
-        $r = Invoke-CleanMgrRun -Handlers @('Windows Upgrade Log Files', 'Temporary Setup Files') -KeyRoot $keyRoot
+        $r = Invoke-CleanMgrRun -Handlers @('Fake Handler One', 'Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal
         $r.Status | Should -Be 'Error'
         $r.Detail | Should -Match 'boom'
-        Get-Flag 'Temporary Setup Files' | Should -Be 7
-        Get-Flag 'Windows Upgrade Log Files' | Should -BeNullOrEmpty
+        Get-Flag 'Active Setup Temp Folders' | Should -Be 7
+        Get-Flag 'Fake Handler One' | Should -BeNullOrEmpty
     }
     It 'reports an error for a non-zero exit code and still restores' {
         Mock -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess { 5 }
-        $r = Invoke-CleanMgrRun -Handlers @('Temporary Setup Files') -KeyRoot $keyRoot
+        $r = Invoke-CleanMgrRun -Handlers @('Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal
         $r.Status | Should -Be 'Error'
         $r.Detail | Should -Match 'exit 5'
-        Get-Flag 'Temporary Setup Files' | Should -BeNullOrEmpty
+        Get-Flag 'Active Setup Temp Folders' | Should -BeNullOrEmpty
     }
     It 'reports a timeout, leaves the process running and still restores' {
         Mock -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess { -1 }
-        $r = Invoke-CleanMgrRun -Handlers @('Temporary Setup Files') -KeyRoot $keyRoot -TimeoutSec 5
+        $r = Invoke-CleanMgrRun -Handlers @('Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal -TimeoutSec 5
         $r.Status | Should -Be 'Error'
         $r.Detail | Should -Match 'still running'
         Should -Invoke -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess -Times 1 -Exactly -ParameterFilter { $TimeoutSec -eq 5 }
-        Get-Flag 'Temporary Setup Files' | Should -BeNullOrEmpty
+        Get-Flag 'Active Setup Temp Folders' | Should -BeNullOrEmpty
     }
     It 'refuses when a non-approved handler already carries the slot value' {
         New-ItemProperty -LiteralPath (Join-Path $keyRoot 'DownloadsFolder') -Name $flag -Value 2 -PropertyType DWord | Out-Null
-        $r = Invoke-CleanMgrRun -Handlers @('Windows Upgrade Log Files') -KeyRoot $keyRoot
+        $r = Invoke-CleanMgrRun -Handlers @('Fake Handler One') -KeyRoot $keyRoot -JournalPath $journal
         $r.Status | Should -Be 'Refused'
         $r.Detail | Should -Match 'DownloadsFolder'
         Should -Invoke -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess -Times 0 -Exactly
-        Get-Flag 'Windows Upgrade Log Files' | Should -BeNullOrEmpty
+        Get-Flag 'Fake Handler One' | Should -BeNullOrEmpty
         Get-Flag 'DownloadsFolder' | Should -Be 2
     }
     It 'refuses a handler whose key does not exist' {
-        $r = Invoke-CleanMgrRun -Handlers @('No Such Handler') -KeyRoot $keyRoot
+        $r = Invoke-CleanMgrRun -Handlers @('No Such Handler') -KeyRoot $keyRoot -JournalPath $journal
         $r.Status | Should -Be 'Refused'
         Should -Invoke -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess -Times 0 -Exactly
         Test-Path -LiteralPath (Join-Path $keyRoot 'No Such Handler') | Should -BeFalse
     }
     It 'refuses an empty handler list' {
-        $r = Invoke-CleanMgrRun -Handlers @() -KeyRoot $keyRoot
+        $r = Invoke-CleanMgrRun -Handlers @() -KeyRoot $keyRoot -JournalPath $journal
         $r.Status | Should -Be 'Refused'
         Should -Invoke -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess -Times 0 -Exactly
     }
     It 'writes nothing in dry-run' {
-        $r = Invoke-CleanMgrRun -Handlers @('Windows Upgrade Log Files', 'Temporary Setup Files') -KeyRoot $keyRoot -DryRun
+        $r = Invoke-CleanMgrRun -Handlers @('Fake Handler One', 'Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal -DryRun
         $r.Status | Should -Be 'DryRun'
         $r.Detail | Should -Match 'would run: cleanmgr /sagerun:0651'
-        $r.Detail | Should -Match 'Windows Upgrade Log Files'
+        $r.Detail | Should -Match 'Fake Handler One'
         Should -Invoke -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess -Times 0 -Exactly
-        Get-Flag 'Windows Upgrade Log Files' | Should -BeNullOrEmpty
-        Get-Flag 'Temporary Setup Files' | Should -BeNullOrEmpty
+        Get-Flag 'Fake Handler One' | Should -BeNullOrEmpty
+        Get-Flag 'Active Setup Temp Folders' | Should -BeNullOrEmpty
     }
     It 'restores every value and still returns a result when every audit write throws' {
-        New-ItemProperty -LiteralPath (Join-Path $keyRoot 'Temporary Setup Files') -Name $flag -Value 7 -PropertyType DWord | Out-Null
+        New-ItemProperty -LiteralPath (Join-Path $keyRoot 'Active Setup Temp Folders') -Name $flag -Value 7 -PropertyType DWord | Out-Null
         Mock -ModuleName DiskCleaner.CleanMgr Write-AuditLog { throw 'disk full' }
         $dir = New-TestRoot
         try {
             $w = New-AuditLog -Path (Join-Path $dir 'audit.csv')
             try {
-                $r = Invoke-CleanMgrRun -Handlers @('Windows Upgrade Log Files', 'Temporary Setup Files') -KeyRoot $keyRoot -Audit $w
+                $r = Invoke-CleanMgrRun -Handlers @('Fake Handler One', 'Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal -Audit $w
             } finally { $w.Dispose() }
         } finally { Remove-TestRoot $dir }
         $r | Should -Not -BeNullOrEmpty
         $r.Status | Should -BeIn @('Done', 'Error')
-        Get-Flag 'Windows Upgrade Log Files' | Should -BeNullOrEmpty
-        Get-Flag 'Temporary Setup Files' | Should -Be 7
+        Get-Flag 'Fake Handler One' | Should -BeNullOrEmpty
+        Get-Flag 'Active Setup Temp Folders' | Should -Be 7
     }
     It 'restores every value and still returns a result when the audit writer is disposed' {
         $dir = New-TestRoot
         try {
             $w = New-AuditLog -Path (Join-Path $dir 'audit.csv')
             $w.Dispose()
-            $r = Invoke-CleanMgrRun -Handlers @('Windows Upgrade Log Files', 'Temporary Setup Files') -KeyRoot $keyRoot -Audit $w
+            $r = Invoke-CleanMgrRun -Handlers @('Fake Handler One', 'Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal -Audit $w
         } finally { Remove-TestRoot $dir }
         $r | Should -Not -BeNullOrEmpty
-        Get-Flag 'Windows Upgrade Log Files' | Should -BeNullOrEmpty
-        Get-Flag 'Temporary Setup Files' | Should -BeNullOrEmpty
+        Get-Flag 'Fake Handler One' | Should -BeNullOrEmpty
+        Get-Flag 'Active Setup Temp Folders' | Should -BeNullOrEmpty
     }
     It 'restores the other handlers when one restore fails' {
         # Pester 6 has no fallback to the real command for a filtered mock, so one mock fails the first
         # handler and removes the value (none existed before) for the others.
         Mock -ModuleName DiskCleaner.CleanMgr Restore-CleanMgrValue {
-            if ($Previous.Handler -eq 'Windows Upgrade Log Files') { throw 'access denied' }
+            if ($Previous.Handler -eq 'Fake Handler One') { throw 'access denied' }
             Remove-ItemProperty -LiteralPath $Previous.Path -Name $Name -Force -ErrorAction Stop
             'removed the value this run created'
         }
@@ -210,7 +336,7 @@ Describe 'Invoke-CleanMgrRun' {
             $csv = Join-Path $dir 'audit.csv'
             $w = New-AuditLog -Path $csv
             try {
-                $r = Invoke-CleanMgrRun -Handlers @('Windows Upgrade Log Files', 'Temporary Setup Files', 'DownloadsFolder') -KeyRoot $keyRoot -Audit $w
+                $r = Invoke-CleanMgrRun -Handlers @('Fake Handler One', 'Active Setup Temp Folders', 'DownloadsFolder') -KeyRoot $keyRoot -JournalPath $journal -Audit $w
             } finally { $w.Dispose() }
             $rows = @(Import-Csv -LiteralPath $csv | Where-Object Action -eq 'RegistryRestore')
             $rows.Count | Should -Be 3
@@ -218,9 +344,11 @@ Describe 'Invoke-CleanMgrRun' {
         } finally { Remove-TestRoot $dir }
         $r.Status | Should -Be 'Error'
         $r.Detail | Should -Match 'access denied'
-        Get-Flag 'Temporary Setup Files' | Should -BeNullOrEmpty
+        Get-Flag 'Active Setup Temp Folders' | Should -BeNullOrEmpty
         Get-Flag 'DownloadsFolder' | Should -BeNullOrEmpty
         Should -Invoke -ModuleName DiskCleaner.CleanMgr Restore-CleanMgrValue -Times 3 -Exactly
+        # The failed value is still journaled, so the next run retries its restore.
+        Test-Path -LiteralPath $journal | Should -BeTrue
     }
     It 'logs one RegistrySet and one RegistryRestore line per value' {
         $dir = New-TestRoot
@@ -228,7 +356,7 @@ Describe 'Invoke-CleanMgrRun' {
             $csv = Join-Path $dir 'audit.csv'
             $w = New-AuditLog -Path $csv
             try {
-                $null = Invoke-CleanMgrRun -Handlers @('Windows Upgrade Log Files', 'Temporary Setup Files') -KeyRoot $keyRoot `
+                $null = Invoke-CleanMgrRun -Handlers @('Fake Handler One', 'Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal `
                     -Audit $w -Phase 'Execute' -Ids @('7', '8')
             } finally { $w.Dispose() }
             $rows = @(Import-Csv -LiteralPath $csv)
@@ -328,28 +456,30 @@ Describe 'Cleanup wiring for CleanMgr items' {
 
     It 'runs once for every approved CM item with handler names from the catalog' {
         # plan.json carries tampered handler names; the catalog ones must be used.
-        $plan = New-FakePlan 'once' @((New-CmItem 1 'CM-UPGLOGS' 'DownloadsFolder'), (New-CmItem 2 'CM-SETUPTMP' 'Evil\..\Key'))
-        $out = & (Join-Path $ScriptsDir 'Invoke-DiskCleanup.ps1') -PlanPath $plan -Approve 1, 2 -DryRun *>&1 | Out-String
+        # CM-UPGLOGS was removed from the catalog (no-impact rule), so an old plan item is refused.
+        $plan = New-FakePlan 'once' @((New-CmItem 1 'CM-SETUPTMP' 'DownloadsFolder'), (New-CmItem 2 'CM-SETUPTMP' 'Evil\..\Key'),
+            (New-CmItem 3 'CM-UPGLOGS' 'Windows Upgrade Log Files'))
+        $out = & (Join-Path $ScriptsDir 'Invoke-DiskCleanup.ps1') -PlanPath $plan -Approve 1, 2, 3 -DryRun *>&1 | Out-String
         Should -Invoke Invoke-CleanMgrRun -Times 1 -Exactly
         Should -Invoke Invoke-CleanMgrRun -Times 1 -Exactly -ParameterFilter {
-            $DryRun -and $Phase -eq 'DryRun' -and (@($Handlers | Sort-Object) -join '|') -eq 'Temporary Setup Files|Windows Upgrade Log Files' -and
+            $DryRun -and $Phase -eq 'DryRun' -and (@($Handlers | Sort-Object -Unique) -join '|') -eq 'Active Setup Temp Folders' -and
             (@($Ids) -join '+') -eq '1+2'
         }
         $out | Should -Match 'unknown \(cleanmgr\)'
         $out | Should -Match 'would run: cleanmgr /sagerun:0651'
         $res = Get-RunResult $plan
         @($res.Items | Where-Object Id -eq 2)[0].Detail | Should -Match 'ran together with item 1'
-        @($res.Items | ForEach-Object Status) | Should -Be @('DryRun', 'DryRun')
+        @($res.Items | Sort-Object Id | ForEach-Object Status) | Should -Be @('DryRun', 'DryRun', 'Refused')
     }
     It 'refuses an item whose key is not a CleanMgr catalog entry' {
-        $plan = New-FakePlan 'unknown' @((New-CmItem 1 'CM-NOPE' 'Temporary Setup Files'))
+        $plan = New-FakePlan 'unknown' @((New-CmItem 1 'CM-NOPE' 'Active Setup Temp Folders'))
         $null = & (Join-Path $ScriptsDir 'Invoke-DiskCleanup.ps1') -PlanPath $plan -Approve 1 -DryRun *>&1
         Should -Invoke Invoke-CleanMgrRun -Times 0 -Exactly
         @((Get-RunResult $plan).Items)[0].Status | Should -Be 'Refused'
     }
     It 'skips CM items without elevation' {
         Mock Test-IsAdmin { $false }
-        $plan = New-FakePlan 'user' @((New-CmItem 1 'CM-UPGLOGS' 'Windows Upgrade Log Files'))
+        $plan = New-FakePlan 'user' @((New-CmItem 1 'CM-SETUPTMP' 'Active Setup Temp Folders'))
         $null = & (Join-Path $ScriptsDir 'Invoke-DiskCleanup.ps1') -PlanPath $plan -Approve 1 -DryRun *>&1
         Should -Invoke Invoke-CleanMgrRun -Times 0 -Exactly
         $r = @((Get-RunResult $plan).Items)[0]
@@ -362,7 +492,7 @@ Describe 'Cleanup wiring for CleanMgr items' {
         $files = [pscustomobject]@{ Id = 2; Key = 'CUSTOM'; Category = 'Test'; Path = $dir; Include = @('*'); MinAgeHours = 0; NoRecurse = $false
             Risk = 'Attention'; Method = 'Files'; SizeBytes = 10; Source = 'Custom'; IndividualApproval = $true; Note = ''
             AllowPersonal = $false; Exclude = @(); ExcludeDirs = @(); GitRisk = 'None'; GitKind = ''; GitParent = ''; GitState = '' }
-        $plan = New-FakePlan 'order' @((New-CmItem 1 'CM-UPGLOGS' 'Windows Upgrade Log Files'), $files)
+        $plan = New-FakePlan 'order' @((New-CmItem 1 'CM-SETUPTMP' 'Active Setup Temp Folders'), $files)
         $null = & (Join-Path $ScriptsDir 'Invoke-DiskCleanup.ps1') -PlanPath $plan -Approve 1, 2 -DryRun *>&1
         @((Get-RunResult $plan).Items | ForEach-Object Id) | Should -Be @(2, 1)
     }
