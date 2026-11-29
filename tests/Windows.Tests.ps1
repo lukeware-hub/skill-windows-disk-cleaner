@@ -223,3 +223,42 @@ Describe 'Invoke-DiskCleanup -RecoverCleanMgr' {
         Should -Invoke Invoke-CleanMgrRecovery -Times 0 -Exactly
     }
 }
+
+Describe 'Analysis reports an unfinished cleanmgr run' {
+    # Same harness as above (copied scripts, Import-Module mocked, empty catalog). Get-CleanMgrJournalPath
+    # is mocked to a test folder, so the real journal and the registry are never touched.
+    BeforeAll {
+        $base = New-TestRoot
+        $copy = Join-Path $base 'scripts'
+        Copy-Item -LiteralPath $ScriptsDir -Destination $copy -Recurse
+        Set-Content -LiteralPath (Join-Path $copy 'DiskCleaner.Targets.ps1') -Value '$DiskCleanerTargets = @()' -Encoding UTF8
+        Import-Module (Join-Path $ScriptsDir 'DiskCleaner.Containers.psm1') -Force
+        Import-Module (Join-Path $ScriptsDir 'DiskCleaner.CleanMgr.psm1') -Force
+        Mock Import-Module { }
+        $journal = Join-Path $base 'cleanmgr-stateflags-journal.json'
+        Mock Get-CleanMgrJournalPath { $journal }.GetNewClosure()
+
+        function Get-JournalPlanItem([string]$Name) {
+            $run = Join-Path $base $Name
+            New-Item -ItemType Directory -Path $run | Out-Null
+            $null = & (Join-Path $copy 'Invoke-DiskAnalysis.ps1') -SkipContainers -SkipBigFolders -OutDir $run *>&1
+            return @((Get-Content -LiteralPath (Join-Path $run 'plan.json') -Raw | ConvertFrom-Json).Items | Where-Object Key -eq 'CM-JOURNAL')
+        }
+    }
+    AfterAll { Remove-TestRoot $base }
+
+    It 'adds one ReportOnly CM-JOURNAL row when the journal exists' {
+        Set-Content -LiteralPath $journal -Value '{}' -Encoding UTF8
+        $items = Get-JournalPlanItem 'run-present'
+        $items.Count | Should -Be 1
+        $items[0].Method | Should -Be 'ReportOnly'
+        $items[0].Risk | Should -Be 'Attention'
+        $items[0].Category | Should -Be 'Windows Update'
+        $items[0].Path | Should -Be $journal
+        $items[0].Note | Should -Be 'A cleanmgr run did not finish: StateFlags0651 values may still be set. The next approved CleanMgr run restores them, or run Invoke-DiskCleanup.ps1 -RecoverCleanMgr (plan first, then -Confirmed).'
+    }
+    It 'adds no row when the journal is absent' {
+        Remove-Item -LiteralPath $journal -Force
+        @(Get-JournalPlanItem 'run-absent').Count | Should -Be 0
+    }
+}

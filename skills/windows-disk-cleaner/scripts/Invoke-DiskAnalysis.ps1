@@ -291,6 +291,17 @@ if (-not $SkipBuiltIn) {
     }
 }
 
+# A leftover CleanMgr journal means a run did not finish and StateFlags0651 values may still be set.
+$cmJournal = Get-CleanMgrJournalPath
+if (Test-Path -LiteralPath $cmJournal -PathType Leaf) {
+    Add-PlanItem @{
+        Key = 'CM-JOURNAL'; Category = 'Windows Update'; Path = $cmJournal; Include = @('*')
+        MinAgeHours = 0; NoRecurse = $false; Risk = 'Attention'; Method = 'ReportOnly'
+        Note = 'A cleanmgr run did not finish: StateFlags0651 values may still be set. The next approved CleanMgr run restores them, or run Invoke-DiskCleanup.ps1 -RecoverCleanMgr (plan first, then -Confirmed).'
+        AllowPersonal = $false; SizeBytes = [int64]0; Files = 0; Skipped = 0; SkipSummary = ''; Source = 'BuiltIn'
+    }
+}
+
 # Docker Desktop + WSL ----------------------------------------------------------
 # Inside-the-VM items free space inside a virtual disk; Windows only gets it back when the
 # matching 'VhdCompact' item runs. Their sizes add up without double counting:
