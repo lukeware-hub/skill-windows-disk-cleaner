@@ -257,6 +257,18 @@ Describe 'Invoke-CleanMgrRun' {
         Test-Path -LiteralPath $journal | Should -BeTrue
         Should -Invoke -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess -Times 0 -Exactly
     }
+    It 'refuses when the journal path is a directory and never deletes it (<Case>)' -ForEach @(
+        @{ Case = 'run'; Dry = $false }
+        @{ Case = 'dry-run'; Dry = $true }
+    ) {
+        New-Item -ItemType Directory -Path $journal | Out-Null
+        $r = Invoke-CleanMgrRun -Handlers @('Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal -DryRun:$Dry
+        $r.Status | Should -Be 'Refused'
+        $r.Detail | Should -Match ([regex]::Escape("journal path is a directory: $journal; remove it by hand"))
+        Test-Path -LiteralPath $journal -PathType Container | Should -BeTrue
+        Get-Flag 'Active Setup Temp Folders' | Should -BeNullOrEmpty
+        Should -Invoke -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess -Times 0 -Exactly
+    }
     It 'refuses a failed orphan restore with handler, expected value and recovery hint' {
         New-ItemProperty -LiteralPath (Join-Path $keyRoot 'Active Setup Temp Folders') -Name $flag -Value 2 -PropertyType DWord | Out-Null
         @{ Slot = '0651'; Entries = @(@{ Handler = 'Active Setup Temp Folders'; Existed = $true; Kind = 'DWord'; Data = 7 }) } |
@@ -762,6 +774,18 @@ Describe 'CleanMgr journal and lock' {
             $r.Detail | Should -Match 'handler key no longer exists'
             Test-Path -LiteralPath (Join-Path $keyRoot 'Gone Handler') | Should -BeFalse
             Test-Path -LiteralPath $journal | Should -BeTrue
+        }
+        It 'refuses plan and confirm when the journal path is a directory and never deletes it' {
+            Set-Flag 'Fake Handler One' 2
+            New-Item -ItemType Directory -Path $journal | Out-Null
+            $p = Invoke-CleanMgrRecovery -KeyRoot $keyRoot -JournalPath $journal -LockName $lock
+            $c = Invoke-CleanMgrRecovery -KeyRoot $keyRoot -JournalPath $journal -LockName $lock -Confirmed -ExpectSource Scan -ExpectActions 1
+            foreach ($r in $p, $c) {
+                $r.Status | Should -Be 'Refused'
+                $r.Detail | Should -Match ([regex]::Escape("journal path is a directory: $journal; remove it by hand"))
+            }
+            Test-Path -LiteralPath $journal -PathType Container | Should -BeTrue
+            Get-Flag 'Fake Handler One' | Should -Be 2
         }
         It 'keeps the journal and reports Error when a journal restore fails' {
             Write-KilledRunState

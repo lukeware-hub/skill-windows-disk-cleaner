@@ -16,8 +16,13 @@
 #   * Only one real run at a time: a named mutex (Global\WindowsDiskCleaner-CleanMgr) is taken
 #     without waiting; a run that cannot take it is refused with nothing written.
 #   * Guided recovery (Invoke-CleanMgrRecovery, Invoke-DiskCleanup.ps1 -RecoverCleanMgr) writes only with
-#     -Confirmed, under the run lock. It restores from a usable journal; without one it removes only
-#     StateFlags<slot> values of kind DWord with data 2 and keeps every other value.
+#     -Confirmed, under the run lock, and only when the source and number of changes still match the
+#     approved plan (-ExpectSource / -ExpectActions). It restores from a usable journal; without one it
+#     removes only StateFlags<slot> values of kind DWord with data 2 and keeps every other value, and
+#     renames an unusable journal to <journal>.unusable-<yyyyMMdd-HHmmss>. A journal that exists but
+#     cannot be read refuses the recovery.
+#   * A directory at the journal path refuses runs and recovery; it is never deleted automatically.
+#   * A handler key that no longer exists is never recreated by a restore.
 #   * Start-CleanMgrProcess is the only place that starts cleanmgr.exe. It waits and never kills the
 #     process: on timeout it reports and leaves it running.
 #   * Handler names come from the catalog (DiskCleaner.Targets.ps1), never from plan.json; the caller
@@ -365,6 +370,12 @@ function Invoke-CleanMgrRun {
         }
     }
     try {
+        # A directory where the journal should be is never deleted automatically.
+        if (Test-Path -LiteralPath $JournalPath -PathType Container) {
+            $result.Status = 'Refused'
+            $result.Detail = "The journal path is a directory: $JournalPath; remove it by hand. Nothing was written."
+            return $result
+        }
         # A temp journal left by a run that died while writing it is never a usable journal.
         if (-not $DryRun) {
             try { if (Test-Path -LiteralPath "$JournalPath.tmp" -PathType Leaf) { Remove-Item -LiteralPath "$JournalPath.tmp" -Force -ErrorAction Stop } } catch { }
@@ -373,7 +384,7 @@ function Invoke-CleanMgrRun {
         # A journal left behind means an earlier run died with its values still written: put them back
         # first. -DryRun only reports it. Nothing else is written while a journal cannot be restored.
         $orphanNote = ''
-        if (Test-Path -LiteralPath $JournalPath) {
+        if (Test-Path -LiteralPath $JournalPath -PathType Leaf) {
             if ($DryRun) {
                 $orphanNote = "orphaned journal $JournalPath found; a real run restores its $name values first. "
             } else {
@@ -568,6 +579,12 @@ function Invoke-CleanMgrRecovery {
         $notes.Add('another run holds the lock; confirm later.')
     }
     try {
+        # A directory where the journal should be is never deleted automatically.
+        if (Test-Path -LiteralPath $JournalPath -PathType Container) {
+            $result.Status = 'Refused'
+            $result.Detail = (@($notes) + "The journal path is a directory: $JournalPath; remove it by hand. Nothing was written.") -join ' '
+            return $result
+        }
         # Source: the journal when it can be used, otherwise a scan of every handler key.
         $entries = $null
         $journalUnusable = $false
