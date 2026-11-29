@@ -144,11 +144,13 @@ function New-AllowEntry {
     param(
         [Parameter(Mandatory)][string]$Path,
         [string[]]$Include = @('*'), [string[]]$Exclude = @(), [double]$MinAgeHours = 0,
-        [bool]$NoRecurse = $false, [string[]]$DenySegment = @()
+        [bool]$NoRecurse = $false, [string[]]$DenySegment = @(),
+        # KeepDirs: only files may go; folders (app-created, such as INetCache buckets) are never removed.
+        [bool]$KeepDirs = $false
     )
     return [pscustomobject]@{
         Path = $Path; Include = @($Include); Exclude = @($Exclude); MinAgeHours = $MinAgeHours
-        NoRecurse = $NoRecurse; DenySegment = @($DenySegment)
+        NoRecurse = $NoRecurse; DenySegment = @($DenySegment); KeepDirs = $KeepDirs
     }
 }
 
@@ -203,7 +205,7 @@ function Get-DeletionAllowlist {
     foreach ($p in Get-UserProfiles) {
         foreach ($sub in @('AC\INetCache', 'AC\Temp', 'TempState')) {
             $list += New-AllowEntry -Path "$($p.FullName)\AppData\Local\Packages\*\$sub" -MinAgeHours 24 `
-                -DenySegment @(Get-StorePackageDenyList)
+                -DenySegment @(Get-StorePackageDenyList) -KeepDirs $true
         }
     }
     return $list
@@ -1146,6 +1148,8 @@ function New-FilesWorkCtx {
     $isLeaf = Test-Path -LiteralPath $Root -PathType Leaf
     $m = Merge-AllowRestriction -Include $Include -Exclude $Exclude -MinAgeHours $MinAgeHours -NoRecurse $NoRecurse -Restriction $Restriction
     $recurse = -not $m.NoRecurse
+    # An allowlist entry with KeepDirs (Store app folders) never has its folders removed.
+    $keepDirs = $null -ne $Restriction -and $null -ne $Restriction.PSObject.Properties['KeepDirs'] -and [bool]$Restriction.KeepDirs
     $ctx = @{
         RootPrefix       = if ($isLeaf) { (Split-Path -Parent $Root) + '\' } else { "$Root\" }
         Cutoff           = (Get-Date).AddHours(-$m.MinAgeHours)
@@ -1158,7 +1162,7 @@ function New-FilesWorkCtx {
         GitDirPrefix     = [string[]]@($GitDirPrefix | Where-Object { $_ })
         DryRun           = $DryRun
         RemoveEmpty      = -not $DryRun -and -not $isLeaf -and $recurse -and (@($m.Include) -join '') -eq '*' -and
-                           @($m.RequireInclude).Count -eq 0
+                           @($m.RequireInclude).Count -eq 0 -and -not $keepDirs
         Phase            = $Phase; Id = $Id; Risk = $Risk
         UnsafeName       = Get-UnsafeNamePattern
     }

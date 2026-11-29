@@ -262,6 +262,35 @@ Describe 'New-FilesWorkCtx without a restriction' {
     }
 }
 
+Describe 'KeepDirs allowlist entries (Store app folders)' {
+    # AC\INetCache buckets and TempState sub-folders are created by the app; only files may go.
+    BeforeAll {
+        $root = New-TestRoot
+        New-TestFile -Path (Join-Path $root 'bucket\old.tmp') -AgeHours 48 | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $root 'emptybucket') | Out-Null
+        $restriction = New-AllowEntry -Path $root -MinAgeHours 24 -KeepDirs $true
+        $w = New-FilesWorkCtx -Root $root -Include @('*') -Restriction $restriction -Phase 'Test' -Id '1' -Risk 'Attention'
+        $results = @(foreach ($u in $w.Units) { Invoke-UnitWork -Unit $u -Ctx $w.Ctx })
+    }
+    AfterAll { Remove-TestRoot $root }
+
+    It 'turns off empty-folder removal' { $w.Ctx.RemoveEmpty | Should -BeFalse }
+    It 'still deletes the old file' {
+        Test-Path -LiteralPath (Join-Path $root 'bucket\old.tmp') | Should -BeFalse
+        ($results | Measure-Object Deleted -Sum).Sum | Should -Be 1
+    }
+    It 'keeps <N>' -ForEach @(@{ N = 'bucket' }, @{ N = 'emptybucket' }) {
+        Test-Path -LiteralPath (Join-Path $root $N) -PathType Container | Should -BeTrue
+    }
+    It 'is set on every Packages allowlist entry and on no other' {
+        $all = @(Get-DeletionAllowlist)
+        $pkg = @($all | Where-Object { $_.Path -match '\\Packages\\' })
+        $pkg.Count | Should -BeGreaterThan 0
+        foreach ($e in $pkg) { $e.KeepDirs | Should -BeTrue }
+        foreach ($e in @($all | Where-Object { $_.Path -notmatch '\\Packages\\' })) { $e.KeepDirs | Should -BeFalse }
+    }
+}
+
 Describe 'Restriction wiring through the analysis and cleanup scripts (custom path)' {
     # Both scripts run in-process against a fake INF-like folder. Their 'Import-Module -Force' calls are
     # mocked so they keep using the module already loaded here, whose allowlist is mocked to hold one
