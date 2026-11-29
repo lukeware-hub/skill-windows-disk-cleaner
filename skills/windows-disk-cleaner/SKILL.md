@@ -274,7 +274,7 @@ run it with `run_in_background`.
 A `CleanMgr` run can be refused with a detail that ends in `To recover: run Invoke-DiskCleanup.ps1
 -RecoverCleanMgr to see the plan, then again with -Confirmed.` That happens when an orphaned journal cannot be
 restored or used (unparsable, from another slot, unknown value kind). A `StateFlags0651` left set on a
-non-approved handler also refuses a run; recovery plans its removal. The analysis also shows a report-only `CM-JOURNAL` row when the journal file exists
+non-approved handler also refuses a run (without the recovery hint); recovery plans its removal only when the value is DWORD 2. Any other value is kept: tell the user which handler holds it and that they must clear it themselves, because the run stays refused until then. The analysis also shows a report-only `CM-JOURNAL` row when the journal file exists
 (an earlier cleanmgr run did not finish). Recovery needs an elevated shell.
 
 1. Plan (writes nothing, takes no lock):
@@ -562,8 +562,7 @@ belongs to the parent repo, which is kept), remotes, and linked worktrees outsid
   branches live in the parent repo); unpushed branch commits are reported as kept in the parent.
 - A folder inside a repo's working tree (Kind `InsideRepo`): loss when files under it have uncommitted
   changes or ignored files that no remote has; otherwise the note names the repo.
-- Every repo/worktree nested below the path is checked, at any depth (e.g. `workspace\org
-epo`, or a
+- Every repo/worktree nested below the path is checked, at any depth (e.g. `workspace\org\repo`, or a
   vendored clone inside a repo): the note says how many it holds and which would lose work
   (`GitRisk = 'Loss'` when any would). No separate items are created.
 Git is only read (`GIT_OPTIONAL_LOCKS=0`; discovery never climbs above the path, except one
