@@ -596,6 +596,202 @@ Describe 'CleanMgr journal and lock' {
         Test-Path -LiteralPath $journal | Should -BeFalse
         $calls.Count | Should -Be 1
     }
+
+    Context 'Invoke-CleanMgrRecovery' {
+        # Same per-test journal, lock and HKCU key root as above. Recovery never starts cleanmgr.
+        BeforeAll {
+            function Set-Flag([string]$Handler, $Value, [string]$Kind = 'DWord') {
+                $p = Join-Path $keyRoot $Handler
+                if (-not (Test-Path -LiteralPath $p)) { New-Item -Path $p -Force | Out-Null }
+                New-ItemProperty -LiteralPath $p -Name $flag -Value $Value -PropertyType $Kind -Force | Out-Null
+            }
+            function Get-FlagKind([string]$Handler) {
+                return (Get-Item -LiteralPath (Join-Path $keyRoot $Handler)).GetValueKind($flag)
+            }
+            # State left by a run killed after its write: both values are 2; the journal holds 7 / absent.
+            function Write-KilledRunState {
+                Set-Flag 'Active Setup Temp Folders' 2
+                Set-Flag 'Fake Handler One' 2
+                @{ Slot = '0651'; Entries = @(
+                        @{ Handler = 'Active Setup Temp Folders'; Existed = $true; Kind = 'DWord'; Data = 7 }
+                        @{ Handler = 'Fake Handler One'; Existed = $false; Kind = $null; Data = $null }
+                    ) } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $journal -Encoding UTF8
+            }
+            # Garbage journal; A = DWORD 2, B = DWORD 7, C = String '2', D = QWORD 2.
+            function Write-ScanState {
+                Set-Content -LiteralPath $journal -Value 'garbage{' -Encoding UTF8
+                Set-Flag 'Fake Handler One' 2
+                Set-Flag 'Active Setup Temp Folders' 7
+                Set-Flag 'DownloadsFolder' '2' 'String'
+                Set-Flag 'QWord Handler' 2 'QWord'
+            }
+            function Get-Bytes([string]$Path) { return (@([IO.File]::ReadAllBytes($Path)) -join ',') }
+            function Get-Action($Result, [string]$Handler) {
+                return @($Result.Actions | Where-Object { $_.Path -eq "$(Join-Path $keyRoot $Handler)\$flag" })
+            }
+        }
+
+        It 'plans a restore from a readable journal and writes nothing' {
+            Write-KilledRunState
+            $before = Get-Bytes $journal
+            $r = Invoke-CleanMgrRecovery -KeyRoot $keyRoot -JournalPath $journal -LockName $lock
+            $r.Status | Should -Be 'Plan'
+            $r.Source | Should -Be 'Journal'
+            @($r.Actions).Count | Should -Be 2
+            $a = Get-Action $r 'Active Setup Temp Folders'
+            $a.Count | Should -Be 1
+            $a[0].Action | Should -Be 'Restore'
+            $a[0].From | Should -Be 'DWord 2'
+            $a[0].To | Should -Be 'DWord 7'
+            $b = Get-Action $r 'Fake Handler One'
+            $b[0].Action | Should -Be 'Remove'
+            $b[0].To | Should -Be 'absent'
+            Get-Flag 'Active Setup Temp Folders' | Should -Be 2
+            Get-Flag 'Fake Handler One' | Should -Be 2
+            Get-Bytes $journal | Should -Be $before
+            Test-Path -LiteralPath "$journal.tmp" | Should -BeFalse
+            Should -Invoke -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess -Times 0 -Exactly
+        }
+        It 'does not touch a temp journal without -Confirmed' {
+            Write-KilledRunState
+            Set-Content -LiteralPath "$journal.tmp" -Value 'partial' -NoNewline
+            $null = Invoke-CleanMgrRecovery -KeyRoot $keyRoot -JournalPath $journal -LockName $lock
+            Get-Content -LiteralPath "$journal.tmp" -Raw | Should -Be 'partial'
+        }
+        It 'applies the journal with -Confirmed, removes the journal and temp file and audits each restore' {
+            Write-KilledRunState
+            Set-Content -LiteralPath "$journal.tmp" -Value 'partial' -NoNewline
+            $dir = New-TestRoot
+            try {
+                $csv = Join-Path $dir 'audit.csv'
+                $w = New-AuditLog -Path $csv
+                try {
+                    $r = Invoke-CleanMgrRecovery -KeyRoot $keyRoot -JournalPath $journal -LockName $lock -Confirmed -Audit $w
+                } finally { $w.Dispose() }
+                $rows = @(Import-Csv -LiteralPath $csv | Where-Object Action -eq 'RegistryRestore')
+                $rows.Count | Should -Be 2
+                foreach ($row in $rows) {
+                    $row.Reason | Should -Match '^recovery'
+                    $row.Phase | Should -Be 'Recover'
+                    $row.Result | Should -Be 'Done'
+                }
+            } finally { Remove-TestRoot $dir }
+            $r.Status | Should -Be 'Done'
+            $r.Source | Should -Be 'Journal'
+            Get-Flag 'Active Setup Temp Folders' | Should -Be 7
+            Get-FlagKind 'Active Setup Temp Folders' | Should -Be ([Microsoft.Win32.RegistryValueKind]::DWord)
+            Get-Flag 'Fake Handler One' | Should -BeNullOrEmpty
+            Test-Path -LiteralPath $journal | Should -BeFalse
+            Test-Path -LiteralPath "$journal.tmp" | Should -BeFalse
+            Should -Invoke -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess -Times 0 -Exactly
+        }
+        It 'keeps the journal and reports Error when a journal restore fails' {
+            Write-KilledRunState
+            Mock -ModuleName DiskCleaner.CleanMgr Restore-CleanMgrValue { throw 'access denied' }
+            $r = Invoke-CleanMgrRecovery -KeyRoot $keyRoot -JournalPath $journal -LockName $lock -Confirmed
+            $r.Status | Should -Be 'Error'
+            $r.Detail | Should -Match 'access denied'
+            Test-Path -LiteralPath $journal | Should -BeTrue
+        }
+        It 'plans from a scan when the journal is unusable: Remove only DWORD 2, Keep the rest' {
+            Write-ScanState
+            $before = Get-Bytes $journal
+            $r = Invoke-CleanMgrRecovery -KeyRoot $keyRoot -JournalPath $journal -LockName $lock
+            $r.Status | Should -Be 'Plan'
+            $r.Source | Should -Be 'Scan'
+            $r.Detail | Should -Match 'journal'
+            @($r.Actions).Count | Should -Be 4
+            (Get-Action $r 'Fake Handler One')[0].Action | Should -Be 'Remove'
+            (Get-Action $r 'Fake Handler One')[0].From | Should -Be 'DWord 2'
+            foreach ($h in 'Active Setup Temp Folders', 'DownloadsFolder', 'QWord Handler') {
+                $k = Get-Action $r $h
+                $k.Count | Should -Be 1 -Because $h
+                $k[0].Action | Should -Be 'Keep' -Because $h
+                $k[0].Reason | Should -Not -BeNullOrEmpty -Because $h
+            }
+            (Get-Action $r 'DownloadsFolder')[0].From | Should -Be "String '2'"
+            Get-Flag 'Fake Handler One' | Should -Be 2
+            Get-Bytes $journal | Should -Be $before
+        }
+        It 'removes only the DWORD 2 value with -Confirmed and deletes the unusable journal' {
+            Write-ScanState
+            $dir = New-TestRoot
+            try {
+                $csv = Join-Path $dir 'audit.csv'
+                $w = New-AuditLog -Path $csv
+                try {
+                    $r = Invoke-CleanMgrRecovery -KeyRoot $keyRoot -JournalPath $journal -LockName $lock -Confirmed -Audit $w
+                } finally { $w.Dispose() }
+                $rows = @(Import-Csv -LiteralPath $csv | Where-Object Action -eq 'RegistryRestore')
+                $rows.Count | Should -Be 1
+                $rows[0].Path | Should -Be "$(Join-Path $keyRoot 'Fake Handler One')\$flag"
+                $rows[0].Reason | Should -Match '^recovery'
+            } finally { Remove-TestRoot $dir }
+            $r.Status | Should -Be 'Done'
+            $r.Source | Should -Be 'Scan'
+            Get-Flag 'Fake Handler One' | Should -BeNullOrEmpty
+            Get-Flag 'Active Setup Temp Folders' | Should -Be 7
+            Get-FlagKind 'Active Setup Temp Folders' | Should -Be ([Microsoft.Win32.RegistryValueKind]::DWord)
+            Get-Flag 'DownloadsFolder' | Should -Be '2'
+            Get-FlagKind 'DownloadsFolder' | Should -Be ([Microsoft.Win32.RegistryValueKind]::String)
+            Get-Flag 'QWord Handler' | Should -Be 2
+            Get-FlagKind 'QWord Handler' | Should -Be ([Microsoft.Win32.RegistryValueKind]::QWord)
+            Test-Path -LiteralPath $journal | Should -BeFalse
+        }
+        It 'plans nothing and confirms Done when there is no journal and no value' {
+            $r = Invoke-CleanMgrRecovery -KeyRoot $keyRoot -JournalPath $journal -LockName $lock
+            $r.Status | Should -Be 'Plan'
+            $r.Source | Should -Be 'Scan'
+            @($r.Actions).Count | Should -Be 0
+            $r = Invoke-CleanMgrRecovery -KeyRoot $keyRoot -JournalPath $journal -LockName $lock -Confirmed
+            $r.Status | Should -Be 'Done'
+            @($r.Actions).Count | Should -Be 0
+        }
+        It 'refuses -Confirmed while another run holds the lock and writes nothing' {
+            Write-KilledRunState
+            Set-Content -LiteralPath "$journal.tmp" -Value 'partial' -NoNewline
+            $before = Get-Bytes $journal
+            $holder = Start-MutexHolder -Name $lock
+            try {
+                $r = Invoke-CleanMgrRecovery -KeyRoot $keyRoot -JournalPath $journal -LockName $lock -Confirmed
+            } finally { Stop-MutexHolder $holder }
+            $r.Status | Should -Be 'Refused'
+            $r.Detail | Should -Match 'nothing was written'
+            Get-Flag 'Active Setup Temp Folders' | Should -Be 2
+            Get-Flag 'Fake Handler One' | Should -Be 2
+            Get-Bytes $journal | Should -Be $before
+            Get-Content -LiteralPath "$journal.tmp" -Raw | Should -Be 'partial'
+        }
+        It 'still plans while another run holds the lock and says to confirm later' {
+            Write-KilledRunState
+            $holder = Start-MutexHolder -Name $lock
+            try {
+                $r = Invoke-CleanMgrRecovery -KeyRoot $keyRoot -JournalPath $journal -LockName $lock
+            } finally { Stop-MutexHolder $holder }
+            $r.Status | Should -Be 'Plan'
+            @($r.Actions).Count | Should -Be 2
+            $r.Detail | Should -Match ([regex]::Escape('another run holds the lock; confirm later'))
+            Get-Flag 'Active Setup Temp Folders' | Should -Be 2
+        }
+        It 'refuses and keeps the journal when the scan cannot read every handler key' {
+            Write-ScanState
+            Mock -ModuleName DiskCleaner.CleanMgr Get-ChildItem { throw 'access denied' }
+            $r = Invoke-CleanMgrRecovery -KeyRoot $keyRoot -JournalPath $journal -LockName $lock -Confirmed
+            $r.Status | Should -Be 'Refused'
+            $r.Detail | Should -Match 'access denied'
+            Get-Flag 'Fake Handler One' | Should -Be 2
+            Test-Path -LiteralPath $journal | Should -BeTrue
+        }
+        It 'lists every handler holding the slot value with its kind and data (Get-CleanMgrSlotValues)' {
+            Write-ScanState
+            $v = @(InModuleScope DiskCleaner.CleanMgr -Parameters @{ R = $keyRoot } { param($R) Get-CleanMgrSlotValues -KeyRoot $R })
+            $v.Count | Should -Be 4
+            $s = @($v | Where-Object Handler -eq 'DownloadsFolder')[0]
+            $s.Kind | Should -Be ([Microsoft.Win32.RegistryValueKind]::String)
+            $s.Value | Should -Be '2'
+            $s.Path | Should -Be (Join-Path $keyRoot 'DownloadsFolder')
+        }
+    }
 }
 
 Describe 'Analysis wiring for CleanMgr items' {

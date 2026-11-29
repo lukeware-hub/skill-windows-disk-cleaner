@@ -35,17 +35,24 @@
 .EXAMPLE
     & .\Invoke-DiskCleanup.ps1 -PlanPath <plan.json> -Approve 1,2,5              # estimate only
     & .\Invoke-DiskCleanup.ps1 -PlanPath <plan.json> -Approve 1,2,5 -Confirmed   # after user confirms
+
+.EXAMPLE
+    & .\Invoke-DiskCleanup.ps1 -RecoverCleanMgr              # plan the recovery of StateFlags values (writes nothing)
+    & .\Invoke-DiskCleanup.ps1 -RecoverCleanMgr -Confirmed   # apply it, after the user confirmed the printed plan
 #>
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Plan')]
 param(
-    [Parameter(Mandatory)][string]$PlanPath,
-    [int[]]$Approve = @(),
-    [switch]$ApproveAllSafe,
-    [switch]$DryRun,
-    [switch]$Confirmed,   # required to delete; set only after the user confirmed the printed estimate
-    [int]$MaxUnexpectedErrors = 20,
-    [int]$ThrottleLimit = [Environment]::ProcessorCount,  # parallel workers for file targets (PowerShell 7+)
-    [switch]$AllowShutdown   # VhdCompact may stop running containers / WSL distros (ask the user first)
+    [Parameter(Mandatory, ParameterSetName = 'Plan')][string]$PlanPath,
+    [Parameter(ParameterSetName = 'Plan')][int[]]$Approve = @(),
+    [Parameter(ParameterSetName = 'Plan')][switch]$ApproveAllSafe,
+    [Parameter(ParameterSetName = 'Plan')][switch]$DryRun,
+    # Required to delete (or, with -RecoverCleanMgr, to write); set only after the user confirmed the printed estimate or plan.
+    [Parameter(ParameterSetName = 'Plan')][Parameter(ParameterSetName = 'Recover')][switch]$Confirmed,
+    [Parameter(ParameterSetName = 'Plan')][int]$MaxUnexpectedErrors = 20,
+    [Parameter(ParameterSetName = 'Plan')][int]$ThrottleLimit = [Environment]::ProcessorCount,  # parallel workers for file targets (PowerShell 7+)
+    [Parameter(ParameterSetName = 'Plan')][switch]$AllowShutdown,   # VhdCompact may stop running containers / WSL distros (ask the user first)
+    # Recovery of StateFlags values left by a Disk Cleanup run that died (see Invoke-CleanMgrRecovery).
+    [Parameter(Mandatory, ParameterSetName = 'Recover')][switch]$RecoverCleanMgr
 )
 
 $ErrorActionPreference = 'Stop'
@@ -57,6 +64,37 @@ $script:UnsafeNamePattern = Get-UnsafeNamePattern
 # The deletion work unit lives in DiskCleaner.Common.psm1 (Invoke-UnitWork / Get-UnitWorkText) so it
 # can be unit-tested; it stays self-contained so it can run in a parallel runspace.
 $script:UnitWorkText = Get-UnitWorkText
+
+if ($PSCmdlet.ParameterSetName -eq 'Recover') {
+    # Plans (no -Confirmed: writes nothing to the registry or the journal) or applies the recovery,
+    # prints one line per action, then RECOVERY_PLAN=<n> or RECOVERY_RESULT=<Status>.
+    if (-not (Test-IsAdmin)) {
+        Write-Host 'Requires elevation: run -RecoverCleanMgr from an elevated PowerShell.'
+        exit 1
+    }
+    $runDir = Join-Path (Get-DataRoot) ("runs\{0}-recover" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    New-Item -ItemType Directory -Path $runDir -Force | Out-Null
+    $audit = New-AuditLog -Path (Join-Path $runDir 'audit.csv')
+    try {
+        $rec = Invoke-CleanMgrRecovery -Confirmed:$Confirmed -Audit $audit -Phase 'Recover'
+    } finally { $audit.Dispose() }
+    foreach ($a in @($rec.Actions)) {
+        $line = "  [$($a.Action)] $($a.Path) ($($a.From))"
+        if ($a.Action -eq 'Restore') { $line += " -> $($a.To)" }
+        if ($a.Action -eq 'Keep') { $line += ": $($a.Reason)" }
+        Write-Host $line
+    }
+    if ($rec.Source) { Write-Host "  Source: $($rec.Source)" }
+    if ($rec.Detail) { Write-Host "  $($rec.Detail)" }
+    Write-Host "AUDIT=$(Join-Path $runDir 'audit.csv')"
+    if (-not $Confirmed -and $rec.Status -eq 'Plan') {
+        Write-Host "RECOVERY_PLAN=$(@($rec.Actions | Where-Object { $_.Action -ne 'Keep' }).Count)"
+        exit 0
+    }
+    Write-Host "RECOVERY_RESULT=$($rec.Status)"
+    exit $(if ($rec.Status -eq 'Done') { 0 } else { 1 })
+}
+
 $plan = Get-Content -LiteralPath $PlanPath -Raw | ConvertFrom-Json
 $runDir = Split-Path -Parent (Resolve-Path -LiteralPath $PlanPath).ProviderPath
 $audit = New-AuditLog -Path (Join-Path $runDir 'audit.csv')

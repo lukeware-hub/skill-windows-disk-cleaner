@@ -173,3 +173,53 @@ Describe 'Non-admin analysis keeps unreadable WIN-* system folders as report-onl
         @(Get-FakePlanItem $true).Count | Should -Be 0
     }
 }
+
+Describe 'Invoke-DiskCleanup -RecoverCleanMgr' {
+    # Same harness as above (copied scripts, Import-Module mocked). Invoke-CleanMgrRecovery is mocked,
+    # so the registry is never read or written; Get-DataRoot points the run folder at a test folder.
+    BeforeAll {
+        $base = New-TestRoot
+        $copy = Join-Path $base 'scripts'
+        Copy-Item -LiteralPath $ScriptsDir -Destination $copy -Recurse
+        Import-Module (Join-Path $ScriptsDir 'DiskCleaner.Containers.psm1') -Force
+        Import-Module (Join-Path $ScriptsDir 'DiskCleaner.CleanMgr.psm1') -Force
+        Mock Import-Module { }
+        Mock Get-DataRoot { $base }.GetNewClosure()
+        Mock -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess { throw 'must not run' }
+    }
+    AfterAll { Remove-TestRoot $base }
+    BeforeEach {
+        Mock Invoke-CleanMgrRecovery {
+            [pscustomobject]@{ Status = 'Plan'; Detail = 'mocked'; Source = 'Scan'
+                Actions = @([pscustomobject]@{ Path = 'HKLM:\Fake\Handler\StateFlags0651'; Action = 'Remove'; From = 'DWord 2'; To = 'absent'; Reason = 'mocked' }) }
+        }
+    }
+
+    It 'prints the plan without -PlanPath and passes -Confirmed:$false' {
+        Mock Test-IsAdmin { $true }
+        $out = & (Join-Path $copy 'Invoke-DiskCleanup.ps1') -RecoverCleanMgr *>&1 | Out-String
+        $out | Should -Match 'RECOVERY_PLAN=1'
+        $out | Should -Match ([regex]::Escape('  [Remove] HKLM:\Fake\Handler\StateFlags0651 (DWord 2)'))
+        Should -Invoke Invoke-CleanMgrRecovery -Times 1 -Exactly -ParameterFilter {
+            $PesterBoundParameters.ContainsKey('Confirmed') -and -not $Confirmed -and $Phase -eq 'Recover' -and $null -ne $Audit
+        }
+        @(Get-ChildItem -LiteralPath (Join-Path $base 'runs') -Recurse -Filter 'audit.csv').Count | Should -BeGreaterOrEqual 1
+    }
+    It 'passes -Confirmed and prints the result status' {
+        Mock Test-IsAdmin { $true }
+        Mock Invoke-CleanMgrRecovery { [pscustomobject]@{ Status = 'Done'; Detail = 'mocked'; Source = 'Scan'; Actions = @() } }
+        $out = & (Join-Path $copy 'Invoke-DiskCleanup.ps1') -RecoverCleanMgr -Confirmed *>&1 | Out-String
+        $out | Should -Match 'RECOVERY_RESULT=Done'
+        Should -Invoke Invoke-CleanMgrRecovery -Times 1 -Exactly -ParameterFilter { [bool]$Confirmed }
+    }
+    It 'requires elevation and never calls the recovery' {
+        Mock Test-IsAdmin { $false }
+        $out = & (Join-Path $copy 'Invoke-DiskCleanup.ps1') -RecoverCleanMgr *>&1 | Out-String
+        $out | Should -Match 'Requires elevation'
+        Should -Invoke Invoke-CleanMgrRecovery -Times 0 -Exactly
+    }
+    It 'rejects plan parameters in recovery mode' {
+        { & (Join-Path $copy 'Invoke-DiskCleanup.ps1') -RecoverCleanMgr -Approve 1 *>&1 } | Should -Throw
+        Should -Invoke Invoke-CleanMgrRecovery -Times 0 -Exactly
+    }
+}

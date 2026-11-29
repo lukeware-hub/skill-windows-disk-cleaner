@@ -15,6 +15,9 @@
 #     written to <journal>.tmp and moved into place, so it is never half-written.
 #   * Only one real run at a time: a named mutex (Global\WindowsDiskCleaner-CleanMgr) is taken
 #     without waiting; a run that cannot take it is refused with nothing written.
+#   * Guided recovery (Invoke-CleanMgrRecovery, Invoke-DiskCleanup.ps1 -RecoverCleanMgr) writes only with
+#     -Confirmed, under the run lock. It restores from a usable journal; without one it removes only
+#     StateFlags<slot> values of kind DWord with data 2 and keeps every other value.
 #   * Start-CleanMgrProcess is the only place that starts cleanmgr.exe. It waits and never kills the
 #     process: on timeout it reports and leaves it running.
 #   * Handler names come from the catalog (DiskCleaner.Targets.ps1), never from plan.json; the caller
@@ -44,21 +47,37 @@ function Test-CleanMgrHandler {
     return [bool](Test-Path -LiteralPath (Join-Path $KeyRoot $Handler) -PathType Container)
 }
 
-function Get-CleanMgrForeignFlags {
-    # Handlers not in -Approved that already carry StateFlags<slot> (set by someone else).
-    # Fails closed: throws when the key root, a sub-key or its value names cannot be read, or when
-    # fewer sub-keys are read than the key root holds. The caller refuses the run on any throw.
-    param([string[]]$Approved = @(), [string]$KeyRoot = (Get-CleanMgrKeyRoot))
+function Get-CleanMgrSlotValues {
+    # Every handler key that holds StateFlags<slot>, with its kind and data:
+    # [pscustomobject]@{ Handler; Path (the handler key); Kind (RegistryValueKind); Value }.
+    # Fails closed: throws when the key root, a sub-key or its values cannot be read, or when fewer
+    # sub-keys are read than the key root holds.
+    param([string]$KeyRoot = (Get-CleanMgrKeyRoot))
     $name = Get-CleanMgrValueName
     $expected = [int](Get-Item -LiteralPath $KeyRoot -ErrorAction Stop).SubKeyCount
     $keys = @(Get-ChildItem -LiteralPath $KeyRoot -ErrorAction Stop)
     if ($keys.Count -ne $expected) {
         throw "read $($keys.Count) of $expected Disk Cleanup handler keys under $KeyRoot"
     }
-    $found = [System.Collections.Generic.List[string]]::new()
+    $found = [System.Collections.Generic.List[object]]::new()
     foreach ($k in $keys) {
         $names = @($k.GetValueNames())
-        if ($k.PSChildName -notin $Approved -and $names -contains $name) { $found.Add([string]$k.PSChildName) }
+        if ($names -contains $name) {
+            $found.Add([pscustomobject]@{
+                    Handler = [string]$k.PSChildName; Path = (Join-Path $KeyRoot ([string]$k.PSChildName))
+                    Kind = $k.GetValueKind($name); Value = $k.GetValue($name, $null, 'DoNotExpandEnvironmentNames')
+                })
+        }
+    }
+    return [object[]]@($found)
+}
+
+function Get-CleanMgrForeignFlags {
+    # Handlers not in -Approved that already carry StateFlags<slot> (set by someone else).
+    # Fails closed (see Get-CleanMgrSlotValues). The caller refuses the run on any throw.
+    param([string[]]$Approved = @(), [string]$KeyRoot = (Get-CleanMgrKeyRoot))
+    $found = foreach ($v in @(Get-CleanMgrSlotValues -KeyRoot $KeyRoot)) {
+        if ($v.Handler -notin $Approved) { [string]$v.Handler }
     }
     return [string[]]@($found)
 }
@@ -206,6 +225,73 @@ function Restore-CleanMgrValue {
     return 'removed the value this run created'
 }
 
+function Restore-CleanMgrFromJournal {
+    # Puts back every journal entry (Read-CleanMgrJournal objects), all restores first, then one
+    # RegistryRestore audit line per entry, each in a try/catch, so a failing audit never stops a restore.
+    # Returns one outcome per entry: { Path; Result = Done|Error; Reason; Handler; Expected; Error }.
+    param(
+        [object[]]$Entries = @(),
+        [Parameter(Mandatory)][string]$Name,
+        $Audit = $null,
+        [string]$Phase = '',
+        [string]$TargetId = '-',
+        [Parameter(Mandatory)][string]$Reason
+    )
+    $outcomes = @(foreach ($p in $Entries) {
+            try {
+                $what = Restore-CleanMgrValue -Previous $p -Name $Name
+                [pscustomobject]@{ Handler = $p.Handler; Expected = ''; Error = ''; Path = "$($p.Path)\$Name"; Result = 'Done'; Reason = "${Reason}: $what" }
+            } catch {
+                $exp = if ($p.Exists) { "$($p.Value) ($($p.Kind)) or absent" } else { 'absent' }
+                [pscustomobject]@{ Handler = $p.Handler; Expected = $exp; Error = ([string]$_.Exception.Message).TrimEnd('.', ' '); Path = "$($p.Path)\$Name"; Result = 'Error'; Reason = "${Reason}: $([string]$_.Exception.Message)" }
+            }
+        })
+    foreach ($o in $outcomes) {
+        try { Write-CleanMgrAudit $Audit $Phase $TargetId $o.Path 'RegistryRestore' $o.Result $o.Reason } catch { }
+    }
+    return [object[]]$outcomes
+}
+
+function Format-CleanMgrValue {
+    # 'DWord 2', "String '2'", 'Binary 01 02', or 'absent'.
+    param($Kind, $Value)
+    if ($null -eq $Kind) { return 'absent' }
+    $k = [string]$Kind
+    if ($k -ceq 'String' -or $k -ceq 'ExpandString') { return "$k '$Value'" }
+    if ($k -ceq 'MultiString') { return "$k '$(@($Value) -join "', '")'" }
+    if ($k -ceq 'Binary') { return "$k $((@($Value) | ForEach-Object { '{0:X2}' -f $_ }) -join ' ')".TrimEnd() }
+    return "$k $Value"
+}
+
+function Get-CleanMgrCurrentValue {
+    # The current StateFlags<slot> value of one handler key, formatted; never throws.
+    param([string]$Path, [string]$Name)
+    try {
+        $key = Get-Item -LiteralPath $Path -ErrorAction Stop
+        if (@($key.GetValueNames()) -notcontains $Name) { return 'absent' }
+        return (Format-CleanMgrValue $key.GetValueKind($Name) $key.GetValue($Name, $null, 'DoNotExpandEnvironmentNames'))
+    } catch {
+        return "unreadable ($(([string]$_.Exception.Message).TrimEnd('.', ' ')))"
+    }
+}
+
+function Test-CleanMgrLockBusy {
+    # True when the named run lock exists, i.e. a run holds it (runs open the mutex only while they
+    # hold it). Read-only: never takes the lock. A mutex that exists but cannot be opened counts as busy.
+    param([Parameter(Mandatory)][string]$Name)
+    $m = $null
+    try {
+        if ([System.Threading.Mutex]::TryOpenExisting($Name, [ref]$m)) { return $true }
+        return $false
+    } catch [System.UnauthorizedAccessException] {
+        return $true
+    } catch {
+        return $false
+    } finally {
+        if ($m) { $m.Dispose() }
+    }
+}
+
 function Invoke-CleanMgrRun {
     # Runs cleanmgr /sagerun:<slot> once for the given handlers:
     #   take the run lock -> restore an orphaned journal ->
@@ -273,20 +359,10 @@ function Invoke-CleanMgrRun {
                     $result.Detail = "Orphaned journal $JournalPath cannot be used ($(([string]$_.Exception.Message).TrimEnd('.', ' '))); it was kept and nothing was written. $recoverHint"
                     return $result
                 }
-                $failed = @()
-                $outcomes = foreach ($p in $orphans) {
-                    try {
-                        $what = Restore-CleanMgrValue -Previous $p -Name $name
-                        [pscustomobject]@{ Handler = $p.Handler; Expected = ''; Error = ''; Path = "$($p.Path)\$name"; Result = 'Done'; Reason = "orphaned journal: $what" }
-                    } catch {
-                        $exp = if ($p.Exists) { "$($p.Value) ($($p.Kind)) or absent" } else { 'absent' }
-                        [pscustomobject]@{ Handler = $p.Handler; Expected = $exp; Error = ([string]$_.Exception.Message).TrimEnd('.', ' '); Path = "$($p.Path)\$name"; Result = 'Error'; Reason = "orphaned journal: $([string]$_.Exception.Message)" }
-                    }
-                }
-                foreach ($o in @($outcomes)) {
-                    if ($o.Result -eq 'Error') { $failed += "$($o.Handler): expected $($o.Expected) $([char]0x2014) $($o.Error)" }
-                    try { Write-CleanMgrAudit $Audit $Phase $targetId $o.Path 'RegistryRestore' $o.Result $o.Reason } catch { }
-                }
+                $outcomes = @(Restore-CleanMgrFromJournal -Entries $orphans -Name $name -Audit $Audit -Phase $Phase -TargetId $targetId -Reason 'orphaned journal')
+                $failed = @(foreach ($o in $outcomes) {
+                        if ($o.Result -eq 'Error') { "$($o.Handler): expected $($o.Expected) $([char]0x2014) $($o.Error)" }
+                    })
                 if ($failed) {
                     $result.Status = 'Refused'
                     $result.Detail = "Orphaned journal $JournalPath could not be fully restored; it was kept and nothing was written. $($failed -join '; '). $recoverHint"
@@ -413,5 +489,144 @@ function Invoke-CleanMgrRun {
     }
 }
 
+function Invoke-CleanMgrRecovery {
+    # Guided recovery of StateFlags<slot> values left behind by a run that died (plan -> confirm).
+    #   * A readable journal is the source (Source = Journal): each entry is restored or removed.
+    #   * Otherwise (no journal, or one that cannot be used) the handler keys are scanned (Source = Scan):
+    #     only a value of kind DWord with data 2 (what the skill writes) is removed; anything else is kept.
+    #   * Without -Confirmed it only returns the plan (Status = Plan) and writes nothing: no registry
+    #     change, no journal or <journal>.tmp change, no audit line. It does not take the run lock
+    #     either; when another run holds it, the plan says so and must be confirmed later.
+    #   * With -Confirmed it takes the run lock (Refused when busy, nothing written), re-reads the state
+    #     under the lock, applies the actions (restores first, audit lines after) and deletes the journal
+    #     and <journal>.tmp. Any failed action makes Status Error and keeps the journal.
+    # Returns @{ Status = Plan|Done|Error|Refused; Detail; Source = Journal|Scan;
+    #            Actions = @({ Path; Action = Restore|Remove|Keep; From; To; Reason }) }.
+    param(
+        [string]$KeyRoot = (Get-CleanMgrKeyRoot),
+        [string]$JournalPath = '',
+        [string]$LockName = 'Global\WindowsDiskCleaner-CleanMgr',
+        [switch]$Confirmed,
+        $Audit = $null,
+        [string]$Phase = 'Recover'
+    )
+    $name = Get-CleanMgrValueName
+    if (-not $JournalPath) { $JournalPath = Get-CleanMgrJournalPath }
+    $tmp = "$JournalPath.tmp"
+    $result = [pscustomobject]@{ Status = ''; Detail = ''; Source = ''; Actions = @() }
+
+    $lock = $null
+    $notes = [System.Collections.Generic.List[string]]::new()
+    if ($Confirmed) {
+        try {
+            $lock = Enter-CleanMgrLock -Name $LockName
+        } catch {
+            $result.Status = 'Refused'
+            $result.Detail = "Could not open the run lock $LockName ($($_.Exception.Message)); nothing was written."
+            return $result
+        }
+        if ($null -eq $lock) {
+            $result.Status = 'Refused'
+            $result.Detail = "Another disk cleaner run is using Disk Cleanup (lock $LockName); nothing was written. Try again when it ends."
+            return $result
+        }
+    } elseif (Test-CleanMgrLockBusy -Name $LockName) {
+        $notes.Add('another run holds the lock; confirm later.')
+    }
+    try {
+        # Source: the journal when it can be used, otherwise a scan of every handler key.
+        $entries = $null
+        if (Test-Path -LiteralPath $JournalPath -PathType Leaf) {
+            try {
+                $entries = @(Read-CleanMgrJournal -Path $JournalPath -KeyRoot $KeyRoot)
+            } catch {
+                $notes.Add("Journal $JournalPath cannot be used ($(([string]$_.Exception.Message).TrimEnd('.', ' '))); planned from a scan of the $name values; the journal is deleted once confirmed.")
+            }
+        }
+        $actions = [System.Collections.Generic.List[object]]::new()
+        $scanRemove = [System.Collections.Generic.List[object]]::new()   # Scan source: values to remove
+        if ($null -ne $entries) {
+            $result.Source = 'Journal'
+            foreach ($e in $entries) {
+                $from = Get-CleanMgrCurrentValue -Path $e.Path -Name $name
+                if ($e.Exists) {
+                    $actions.Add([pscustomobject]@{ Path = "$($e.Path)\$name"; Action = 'Restore'; From = $from; To = (Format-CleanMgrValue $e.Kind $e.Value); Reason = 'journal: value before the run' })
+                } else {
+                    $actions.Add([pscustomobject]@{ Path = "$($e.Path)\$name"; Action = 'Remove'; From = $from; To = 'absent'; Reason = 'journal: no value before the run' })
+                }
+            }
+        } else {
+            $result.Source = 'Scan'
+            try {
+                $found = @(Get-CleanMgrSlotValues -KeyRoot $KeyRoot)
+            } catch {
+                $result.Status = 'Refused'
+                $result.Detail = (@($notes) + "Could not read $name on every Disk Cleanup handler ($($_.Exception.Message)); nothing was written.") -join ' '
+                return $result
+            }
+            foreach ($v in $found) {
+                # Only what the skill writes: kind DWord (exact, case-sensitive) and data exactly 2.
+                $isOurs = ([string]$v.Kind -ceq 'DWord') -and ($v.Value -is [int]) -and ($v.Value -eq 2)
+                $from = Format-CleanMgrValue $v.Kind $v.Value
+                if ($isOurs) {
+                    $scanRemove.Add($v)
+                    $actions.Add([pscustomobject]@{ Path = "$($v.Path)\$name"; Action = 'Remove'; From = $from; To = 'absent'; Reason = 'DWORD 2, the value the disk cleaner writes' })
+                } else {
+                    $actions.Add([pscustomobject]@{ Path = "$($v.Path)\$name"; Action = 'Keep'; From = $from; To = $from; Reason = 'not DWORD 2, so not written by the disk cleaner; left as is' })
+                }
+            }
+        }
+        $result.Actions = [object[]]@($actions)
+        $todo = @($actions | Where-Object { $_.Action -ne 'Keep' }).Count
+
+        if (-not $Confirmed) {
+            $result.Status = 'Plan'
+            $what = if ($todo) { "$todo change(s) planned from the $($result.Source.ToLowerInvariant()); run again with -Confirmed to apply them." } else { 'Nothing to recover.' }
+            $result.Detail = (@($notes) + "Nothing was written. $what") -join ' '
+            return $result
+        }
+
+        # Confirmed: restores (or removals) first, audit lines after, each audit line in a try/catch.
+        $failed = [System.Collections.Generic.List[string]]::new()
+        if ($result.Source -eq 'Journal') {
+            $outcomes = @(Restore-CleanMgrFromJournal -Entries $entries -Name $name -Audit $Audit -Phase $Phase -TargetId '-' -Reason 'recovery')
+            foreach ($o in $outcomes) { if ($o.Result -eq 'Error') { $failed.Add("$($o.Path): $($o.Error)") } }
+        } else {
+            $outcomes = @(foreach ($v in $scanRemove) {
+                    try {
+                        Remove-ItemProperty -LiteralPath $v.Path -Name $name -Force -ErrorAction Stop
+                        [pscustomobject]@{ Path = "$($v.Path)\$name"; Result = 'Done'; Reason = 'recovery: removed DWORD 2 (no usable journal)' }
+                    } catch {
+                        [pscustomobject]@{ Path = "$($v.Path)\$name"; Result = 'Error'; Reason = "recovery: $([string]$_.Exception.Message)" }
+                    }
+                })
+            foreach ($o in $outcomes) {
+                if ($o.Result -eq 'Error') { $failed.Add("$($o.Path): $($o.Reason)") }
+                try { Write-CleanMgrAudit $Audit $Phase '-' $o.Path 'RegistryRestore' $o.Result $o.Reason } catch { }
+            }
+        }
+        # <journal>.tmp is never a usable journal; it goes in any case.
+        try { if (Test-Path -LiteralPath $tmp -PathType Leaf) { Remove-Item -LiteralPath $tmp -Force -ErrorAction Stop } } catch {
+            $failed.Add("temp journal $tmp could not be removed: $($_.Exception.Message)")
+        }
+        if ($failed.Count) {
+            $result.Status = 'Error'
+            $kept = if (Test-Path -LiteralPath $JournalPath -PathType Leaf) { " Journal kept at $JournalPath." } else { '' }
+            $result.Detail = "Recovery failed: $($failed -join '; ').$kept"
+            return $result
+        }
+        try { if (Test-Path -LiteralPath $JournalPath -PathType Leaf) { Remove-Item -LiteralPath $JournalPath -Force -ErrorAction Stop } } catch {
+            $result.Status = 'Error'
+            $result.Detail = "Every value was recovered, but the journal $JournalPath could not be removed ($($_.Exception.Message))."
+            return $result
+        }
+        $result.Status = 'Done'
+        $result.Detail = "$todo change(s) applied from the $($result.Source.ToLowerInvariant()); $(@($actions).Count - $todo) value(s) kept."
+        return $result
+    } finally {
+        Exit-CleanMgrLock -Mutex $lock
+    }
+}
+
 Export-ModuleMember -Function Get-CleanMgrSlot, Get-CleanMgrKeyRoot, Test-CleanMgrHandler, Get-CleanMgrForeignFlags,
-    Get-CleanMgrJournalPath, Get-SystemDriveFreeBytes, Start-CleanMgrProcess, Invoke-CleanMgrRun
+    Get-CleanMgrJournalPath, Get-SystemDriveFreeBytes, Start-CleanMgrProcess, Invoke-CleanMgrRun, Invoke-CleanMgrRecovery
