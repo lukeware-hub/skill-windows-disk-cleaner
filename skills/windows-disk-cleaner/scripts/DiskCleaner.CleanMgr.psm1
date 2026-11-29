@@ -149,10 +149,12 @@ function Read-CleanMgrJournal {
         $existed = [bool]$e.Existed
         $kind = $null; $value = $null
         if ($existed) {
-            $kind = [Microsoft.Win32.RegistryValueKind]::None
-            if (-not [Enum]::TryParse([Microsoft.Win32.RegistryValueKind], [string]$e.Kind, $false, [ref]$kind)) {
+            # Exact canonical names only (the writer emits these): no numbers, lists, None/Unknown or other
+            # case. Plain cast, no Enum.TryParse overload that Windows PowerShell 5.1 lacks.
+            if ([string]$e.Kind -cnotin @('String', 'ExpandString', 'Binary', 'DWord', 'MultiString', 'QWord')) {
                 throw "journal holds an unknown value kind '$([string]$e.Kind)' for $h"
             }
+            $kind = [Microsoft.Win32.RegistryValueKind]([string]$e.Kind)
             $value = switch ($kind) {
                 'DWord' { [int]$e.Data }
                 'QWord' { [int64]$e.Data }
@@ -268,7 +270,7 @@ function Invoke-CleanMgrRun {
                     $orphans = @(Read-CleanMgrJournal -Path $JournalPath -KeyRoot $KeyRoot)
                 } catch {
                     $result.Status = 'Refused'
-                    $result.Detail = "Orphaned journal $JournalPath cannot be used ($($_.Exception.Message)); it was kept and nothing was written. $recoverHint"
+                    $result.Detail = "Orphaned journal $JournalPath cannot be used ($(([string]$_.Exception.Message).TrimEnd('.', ' '))); it was kept and nothing was written. $recoverHint"
                     return $result
                 }
                 $failed = @()
@@ -278,7 +280,7 @@ function Invoke-CleanMgrRun {
                         [pscustomobject]@{ Handler = $p.Handler; Expected = ''; Error = ''; Path = "$($p.Path)\$name"; Result = 'Done'; Reason = "orphaned journal: $what" }
                     } catch {
                         $exp = if ($p.Exists) { "$($p.Value) ($($p.Kind)) or absent" } else { 'absent' }
-                        [pscustomobject]@{ Handler = $p.Handler; Expected = $exp; Error = [string]$_.Exception.Message; Path = "$($p.Path)\$name"; Result = 'Error'; Reason = "orphaned journal: $([string]$_.Exception.Message)" }
+                        [pscustomobject]@{ Handler = $p.Handler; Expected = $exp; Error = ([string]$_.Exception.Message).TrimEnd('.', ' '); Path = "$($p.Path)\$name"; Result = 'Error'; Reason = "orphaned journal: $([string]$_.Exception.Message)" }
                     }
                 }
                 foreach ($o in @($outcomes)) {
@@ -292,7 +294,7 @@ function Invoke-CleanMgrRun {
                 }
                 try { Remove-Item -LiteralPath $JournalPath -Force -ErrorAction Stop } catch {
                     $result.Status = 'Refused'
-                    $result.Detail = "Orphaned journal restored but could not be removed ($($_.Exception.Message)); nothing else was written. $recoverHint"
+                    $result.Detail = "Orphaned journal restored but could not be removed ($(([string]$_.Exception.Message).TrimEnd('.', ' '))); nothing else was written. $recoverHint"
                     return $result
                 }
             }

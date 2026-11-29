@@ -215,6 +215,10 @@ Describe 'Invoke-CleanMgrRun' {
     It 'refuses a journal from another slot or with an unknown kind and keeps it byte-identical (<Case>)' -ForEach @(
         @{ Case = 'other slot'; Text = '{"Slot":"0652","Entries":[{"Handler":"Fake Handler One","Existed":false,"Kind":null,"Data":null}]}'; Match = "journal slot '0652' is not 0651" }
         @{ Case = 'no slot'; Text = '{"Entries":[{"Handler":"Fake Handler One","Existed":false,"Kind":null,"Data":null}]}'; Match = "journal slot '' is not 0651" }
+        @{ Case = 'numeric kind'; Text = '{"Slot":"0651","Entries":[{"Handler":"Fake Handler One","Existed":true,"Kind":"7","Data":7}]}'; Match = "unknown value kind '7' for Fake Handler One" }
+        @{ Case = 'kind None'; Text = '{"Slot":"0651","Entries":[{"Handler":"Fake Handler One","Existed":true,"Kind":"None","Data":7}]}'; Match = "unknown value kind 'None' for Fake Handler One" }
+        @{ Case = 'kind Unknown'; Text = '{"Slot":"0651","Entries":[{"Handler":"Fake Handler One","Existed":true,"Kind":"Unknown","Data":7}]}'; Match = "unknown value kind 'Unknown' for Fake Handler One" }
+        @{ Case = 'lower-case kind'; Text = '{"Slot":"0651","Entries":[{"Handler":"Fake Handler One","Existed":true,"Kind":"dword","Data":7}]}'; Match = "unknown value kind 'dword' for Fake Handler One" }
         @{ Case = 'bogus kind'; Text = '{"Slot":"0651","Entries":[{"Handler":"Fake Handler One","Existed":true,"Kind":"Bogus","Data":7}]}'; Match = "unknown value kind 'Bogus' for Fake Handler One" }
     ) {
         New-ItemProperty -LiteralPath (Join-Path $keyRoot 'Fake Handler One') -Name $flag -Value 2 -PropertyType DWord | Out-Null
