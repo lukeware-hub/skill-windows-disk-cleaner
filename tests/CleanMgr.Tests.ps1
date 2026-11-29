@@ -52,6 +52,9 @@ Describe 'CleanMgr module constants' {
         (Get-CleanMgrSlot) | Should -Be '0651'
         (Get-CleanMgrKeyRoot) | Should -Be 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches'
     }
+    It 'exports Get-CleanMgrJournalPath' {
+        @(Get-Command -Module DiskCleaner.CleanMgr -Name Get-CleanMgrJournalPath -ErrorAction SilentlyContinue).Count | Should -Be 1
+    }
 }
 
 Describe 'Test-CleanMgrHandler and Get-CleanMgrForeignFlags' {
@@ -94,8 +97,13 @@ Describe 'Invoke-CleanMgrRun' {
         # The journal always lives in a test folder, never under the real data root.
         $script:jdir = New-TestRoot
         $script:journal = Join-Path $jdir 'cleanmgr-stateflags-journal.json'
+        # A unique lock per test, never the real Global name.
+        $PSDefaultParameterValues['Invoke-CleanMgrRun:LockName'] = 'Local\wdc-test-{0}' -f [guid]::NewGuid().ToString('N')
     }
-    AfterEach { Remove-TestRoot $jdir }
+    AfterEach {
+        $PSDefaultParameterValues.Remove('Invoke-CleanMgrRun:LockName')
+        Remove-TestRoot $jdir
+    }
 
     It 'refuses, writes nothing and never starts cleanmgr when the key root cannot be listed' {
         Mock -ModuleName DiskCleaner.CleanMgr Get-ChildItem { throw 'access denied' }
@@ -368,6 +376,122 @@ Describe 'Invoke-CleanMgrRun' {
                 $row.Path | Should -BeLike '*\StateFlags0651'
             }
         } finally { Remove-TestRoot $dir }
+    }
+}
+
+Describe 'CleanMgr journal and lock' {
+    BeforeAll {
+        # Holds the named mutex from another runspace on its own thread (mutexes are thread-affine and
+        # re-entrant on the owning thread, so the test thread cannot stand in for another run).
+        # Returns a holder; Stop-MutexHolder releases it (or, with -Abandon, its thread ends without
+        # releasing) and cleans up the runspace and handles.
+        function Start-MutexHolder {
+            param([string]$Name, [switch]$Abandon)
+            $h = @{
+                Ready = [System.Threading.ManualResetEvent]::new($false)
+                Release = [System.Threading.ManualResetEvent]::new($false)
+                Box = [hashtable]::Synchronized(@{})
+                Rs = [runspacefactory]::CreateRunspace()
+                Ps = $null; Async = $null
+            }
+            $h.Rs.ThreadOptions = 'UseNewThread'
+            $h.Rs.Open()
+            $h.Ps = [powershell]::Create()
+            $h.Ps.Runspace = $h.Rs
+            $null = $h.Ps.AddScript({
+                    param($n, $ready, $release, $box, $abandon)
+                    $m = [System.Threading.Mutex]::new($false, $n)
+                    $null = $m.WaitOne()
+                    # The handle is kept in $box, so the mutex object outlives this thread when abandoned.
+                    $box.Mutex = $m
+                    $null = $ready.Set()
+                    if (-not $abandon) {
+                        $null = $release.WaitOne(30000)
+                        $m.ReleaseMutex()
+                    }
+                }).AddArgument($Name).AddArgument($h.Ready).AddArgument($h.Release).AddArgument($h.Box).AddArgument([bool]$Abandon)
+            $h.Async = $h.Ps.BeginInvoke()
+            if (-not $h.Ready.WaitOne(10000)) { Stop-MutexHolder $h; throw 'mutex holder did not start' }
+            if ($Abandon) {
+                # The pipeline thread ends while it still owns the mutex: the mutex is now abandoned.
+                $null = $h.Async.AsyncWaitHandle.WaitOne(10000)
+            }
+            return $h
+        }
+        function Stop-MutexHolder {
+            param($Holder)
+            try { $null = $Holder.Release.Set() } catch { }
+            try { if ($Holder.Async -and $Holder.Async.AsyncWaitHandle.WaitOne(10000)) { $null = $Holder.Ps.EndInvoke($Holder.Async) } } catch { }
+            try { if ($Holder.Box.Mutex) { $Holder.Box.Mutex.Dispose() } } catch { }
+            foreach ($d in $Holder.Ps, $Holder.Rs, $Holder.Ready, $Holder.Release) { try { if ($d) { $d.Dispose() } } catch { } }
+        }
+    }
+    BeforeEach {
+        Reset-FakeVolumeCaches
+        $script:calls = @{ Count = 0 }
+        $callsRef = $script:calls
+        Mock -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess { $callsRef.Count++; return 0 }.GetNewClosure()
+        $script:jdir = New-TestRoot
+        $script:journal = Join-Path $jdir 'cleanmgr-stateflags-journal.json'
+        $script:lock = 'Local\wdc-test-{0}' -f [guid]::NewGuid().ToString('N')
+    }
+    AfterEach { Remove-TestRoot $jdir }
+
+    It 'refuses and leaves no journal or temp file when the journal cannot be moved into place' {
+        Mock -ModuleName DiskCleaner.CleanMgr Move-CleanMgrJournalFile { throw 'disk full' }
+        $r = Invoke-CleanMgrRun -Handlers @('Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal -LockName $lock
+        $r.Status | Should -Be 'Refused'
+        Get-Flag 'Active Setup Temp Folders' | Should -BeNullOrEmpty
+        Should -Invoke -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess -Times 0 -Exactly
+        Test-Path -LiteralPath $journal | Should -BeFalse
+        Test-Path -LiteralPath "$journal.tmp" | Should -BeFalse
+    }
+    It 'removes a stale temp journal and runs' {
+        Set-Content -LiteralPath "$journal.tmp" -Value '{ not json' -NoNewline
+        $r = Invoke-CleanMgrRun -Handlers @('Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal -LockName $lock
+        $r.Status | Should -Be 'Done'
+        Test-Path -LiteralPath "$journal.tmp" | Should -BeFalse
+        Test-Path -LiteralPath $journal | Should -BeFalse
+    }
+    It 'refuses while another run holds the lock, then runs once it is released' {
+        $holder = Start-MutexHolder -Name $lock
+        try {
+            $r = Invoke-CleanMgrRun -Handlers @('Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal -LockName $lock
+            $r.Status | Should -Be 'Refused'
+            $r.Detail | Should -Match 'another disk cleaner run'
+            Should -Invoke -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess -Times 0 -Exactly
+            Get-Flag 'Active Setup Temp Folders' | Should -BeNullOrEmpty
+            Test-Path -LiteralPath $journal | Should -BeFalse
+        } finally { Stop-MutexHolder $holder }
+        $r = Invoke-CleanMgrRun -Handlers @('Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal -LockName $lock
+        $r.Status | Should -Be 'Done'
+        $calls.Count | Should -Be 1
+    }
+    It 'takes over an abandoned lock' {
+        $holder = Start-MutexHolder -Name $lock -Abandon
+        try {
+            $r = Invoke-CleanMgrRun -Handlers @('Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal -LockName $lock
+            $r.Status | Should -Be 'Done'
+            $calls.Count | Should -Be 1
+            Get-Flag 'Active Setup Temp Folders' | Should -BeNullOrEmpty
+        } finally { Stop-MutexHolder $holder }
+    }
+    It 'does not take the lock in dry-run' {
+        $holder = Start-MutexHolder -Name $lock
+        try {
+            $r = Invoke-CleanMgrRun -Handlers @('Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal -LockName $lock -DryRun
+            $r.Status | Should -Be 'DryRun'
+        } finally { Stop-MutexHolder $holder }
+    }
+    It 'still runs and restores when the free space cannot be read' {
+        Mock -ModuleName DiskCleaner.CleanMgr Get-SystemDriveFreeBytes { throw 'drive gone' }
+        $r = Invoke-CleanMgrRun -Handlers @('Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal -LockName $lock
+        $r.Status | Should -Be 'Done'
+        $r.FreedBytes | Should -Be 0
+        $r.Detail | Should -Match 'free space'
+        Get-Flag 'Active Setup Temp Folders' | Should -BeNullOrEmpty
+        Test-Path -LiteralPath $journal | Should -BeFalse
+        $calls.Count | Should -Be 1
     }
 }
 
