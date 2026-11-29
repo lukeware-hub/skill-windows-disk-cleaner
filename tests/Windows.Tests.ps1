@@ -199,18 +199,33 @@ Describe 'Invoke-DiskCleanup -RecoverCleanMgr' {
         Mock Test-IsAdmin { $true }
         $out = & (Join-Path $copy 'Invoke-DiskCleanup.ps1') -RecoverCleanMgr *>&1 | Out-String
         $out | Should -Match 'RECOVERY_PLAN=1'
+        $out | Should -Match 'RECOVERY_SOURCE=Scan'
         $out | Should -Match ([regex]::Escape('  [Remove] HKLM:\Fake\Handler\StateFlags0651 (DWord 2)'))
         Should -Invoke Invoke-CleanMgrRecovery -Times 1 -Exactly -ParameterFilter {
             $PesterBoundParameters.ContainsKey('Confirmed') -and -not $Confirmed -and $Phase -eq 'Recover' -and $null -ne $Audit
         }
         @(Get-ChildItem -LiteralPath (Join-Path $base 'runs') -Recurse -Filter 'audit.csv').Count | Should -BeGreaterOrEqual 1
     }
-    It 'passes -Confirmed and prints the result status' {
+    It 'passes -Confirmed with the expected source and action count and prints the result status' {
         Mock Test-IsAdmin { $true }
         Mock Invoke-CleanMgrRecovery { [pscustomobject]@{ Status = 'Done'; Detail = 'mocked'; Source = 'Scan'; Actions = @() } }
-        $out = & (Join-Path $copy 'Invoke-DiskCleanup.ps1') -RecoverCleanMgr -Confirmed *>&1 | Out-String
+        $out = & (Join-Path $copy 'Invoke-DiskCleanup.ps1') -RecoverCleanMgr -Confirmed -ExpectSource Scan -ExpectActions 0 *>&1 | Out-String
         $out | Should -Match 'RECOVERY_RESULT=Done'
-        Should -Invoke Invoke-CleanMgrRecovery -Times 1 -Exactly -ParameterFilter { [bool]$Confirmed }
+        Should -Invoke Invoke-CleanMgrRecovery -Times 1 -Exactly -ParameterFilter {
+            [bool]$Confirmed -and $ExpectSource -ceq 'Scan' -and $ExpectActions -eq 0
+        }
+    }
+    It 'refuses -Confirmed without -ExpectSource and -ExpectActions and calls nothing (<Case>)' -ForEach @(
+        @{ Case = 'neither'; Extra = @{} }
+        @{ Case = 'no -ExpectActions'; Extra = @{ ExpectSource = 'Journal' } }
+        @{ Case = 'no -ExpectSource'; Extra = @{ ExpectActions = 2 } }
+    ) {
+        Mock Test-IsAdmin { $true }
+        $out = & (Join-Path $copy 'Invoke-DiskCleanup.ps1') -RecoverCleanMgr -Confirmed @Extra *>&1 | Out-String
+        $out | Should -Match '-ExpectSource'
+        $out | Should -Match '-ExpectActions'
+        $out | Should -Match 'RECOVERY_RESULT=Refused'
+        Should -Invoke Invoke-CleanMgrRecovery -Times 0 -Exactly
     }
     It 'requires elevation and never calls the recovery' {
         Mock Test-IsAdmin { $false }

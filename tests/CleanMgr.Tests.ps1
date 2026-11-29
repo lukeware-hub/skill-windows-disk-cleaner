@@ -685,6 +685,39 @@ Describe 'CleanMgr journal and lock' {
             Test-Path -LiteralPath "$journal.tmp" | Should -BeFalse
             Should -Invoke -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess -Times 0 -Exactly
         }
+        It 'applies the confirmation when the expected source and action count match the state' {
+            Write-KilledRunState
+            $p = Invoke-CleanMgrRecovery -KeyRoot $keyRoot -JournalPath $journal -LockName $lock
+            $n = @($p.Actions | Where-Object Action -ne 'Keep').Count
+            $r = Invoke-CleanMgrRecovery -KeyRoot $keyRoot -JournalPath $journal -LockName $lock -Confirmed -ExpectSource $p.Source -ExpectActions $n
+            $r.Status | Should -Be 'Done'
+            Get-Flag 'Active Setup Temp Folders' | Should -Be 7
+        }
+        It 'refuses the confirmation when the source changed since the plan (journal corrupted) and writes nothing' {
+            Write-KilledRunState
+            $p = Invoke-CleanMgrRecovery -KeyRoot $keyRoot -JournalPath $journal -LockName $lock
+            $p.Source | Should -Be 'Journal'
+            Set-Content -LiteralPath $journal -Value 'garbage{' -Encoding UTF8
+            $before = Get-Bytes $journal
+            $r = Invoke-CleanMgrRecovery -KeyRoot $keyRoot -JournalPath $journal -LockName $lock -Confirmed -ExpectSource Journal -ExpectActions 2
+            $r.Status | Should -Be 'Refused'
+            $r.Detail | Should -Match 'changed since the plan'
+            $r.Detail | Should -Match 'nothing was written'
+            Get-Flag 'Active Setup Temp Folders' | Should -Be 2
+            Get-Flag 'Fake Handler One' | Should -Be 2
+            Get-Bytes $journal | Should -Be $before
+            @(Get-ChildItem -LiteralPath $jdir -Filter '*.unusable-*').Count | Should -Be 0
+        }
+        It 'refuses the confirmation when the number of planned changes differs and writes nothing' {
+            Write-KilledRunState
+            $before = Get-Bytes $journal
+            $r = Invoke-CleanMgrRecovery -KeyRoot $keyRoot -JournalPath $journal -LockName $lock -Confirmed -ExpectSource Journal -ExpectActions 1
+            $r.Status | Should -Be 'Refused'
+            $r.Detail | Should -Match 'changed since the plan'
+            Get-Flag 'Active Setup Temp Folders' | Should -Be 2
+            Get-Flag 'Fake Handler One' | Should -Be 2
+            Get-Bytes $journal | Should -Be $before
+        }
         It 'keeps the journal and reports Error when a journal restore fails' {
             Write-KilledRunState
             Mock -ModuleName DiskCleaner.CleanMgr Restore-CleanMgrValue { throw 'access denied' }

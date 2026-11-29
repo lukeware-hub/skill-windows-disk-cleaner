@@ -38,7 +38,9 @@
 
 .EXAMPLE
     & .\Invoke-DiskCleanup.ps1 -RecoverCleanMgr              # plan the recovery of StateFlags values (writes nothing)
-    & .\Invoke-DiskCleanup.ps1 -RecoverCleanMgr -Confirmed   # apply it, after the user confirmed the printed plan
+    & .\Invoke-DiskCleanup.ps1 -RecoverCleanMgr -Confirmed -ExpectSource Journal -ExpectActions 2
+    # apply it, after the user confirmed the printed plan; -ExpectSource / -ExpectActions repeat its
+    # RECOVERY_SOURCE and RECOVERY_PLAN lines, and a state that no longer matches them is refused
 #>
 [CmdletBinding(DefaultParameterSetName = 'Plan')]
 param(
@@ -52,7 +54,10 @@ param(
     [Parameter(ParameterSetName = 'Plan')][int]$ThrottleLimit = [Environment]::ProcessorCount,  # parallel workers for file targets (PowerShell 7+)
     [Parameter(ParameterSetName = 'Plan')][switch]$AllowShutdown,   # VhdCompact may stop running containers / WSL distros (ask the user first)
     # Recovery of StateFlags values left by a Disk Cleanup run that died (see Invoke-CleanMgrRecovery).
-    [Parameter(Mandatory, ParameterSetName = 'Recover')][switch]$RecoverCleanMgr
+    [Parameter(Mandatory, ParameterSetName = 'Recover')][switch]$RecoverCleanMgr,
+    # Required with -RecoverCleanMgr -Confirmed: the RECOVERY_SOURCE and RECOVERY_PLAN values of the plan the user approved.
+    [Parameter(ParameterSetName = 'Recover')][ValidateSet('Journal', 'Scan', IgnoreCase = $false)][string]$ExpectSource,
+    [Parameter(ParameterSetName = 'Recover')][ValidateRange(0, [int]::MaxValue)][int]$ExpectActions
 )
 
 $ErrorActionPreference = 'Stop'
@@ -67,7 +72,13 @@ $script:UnitWorkText = Get-UnitWorkText
 
 if ($PSCmdlet.ParameterSetName -eq 'Recover') {
     # Plans (no -Confirmed: writes nothing to the registry or the journal) or applies the recovery,
-    # prints one line per action, then RECOVERY_PLAN=<n> or RECOVERY_RESULT=<Status>.
+    # prints one line per action, then RECOVERY_SOURCE=<Journal|Scan> and RECOVERY_PLAN=<n>, or
+    # RECOVERY_RESULT=<Status>.
+    if ($Confirmed -and -not ($PSBoundParameters.ContainsKey('ExpectSource') -and $PSBoundParameters.ContainsKey('ExpectActions'))) {
+        Write-Host 'Refused: -RecoverCleanMgr -Confirmed needs -ExpectSource and -ExpectActions with the RECOVERY_SOURCE and RECOVERY_PLAN values of the plan the user approved. Nothing was written; run the plan first (-RecoverCleanMgr without -Confirmed).'
+        Write-Host 'RECOVERY_RESULT=Refused'
+        exit 1
+    }
     if (-not (Test-IsAdmin)) {
         Write-Host 'Requires elevation: run -RecoverCleanMgr from an elevated PowerShell.'
         exit 1
@@ -76,7 +87,9 @@ if ($PSCmdlet.ParameterSetName -eq 'Recover') {
     New-Item -ItemType Directory -Path $runDir -Force | Out-Null
     $audit = New-AuditLog -Path (Join-Path $runDir 'audit.csv')
     try {
-        $rec = Invoke-CleanMgrRecovery -Confirmed:$Confirmed -Audit $audit -Phase 'Recover'
+        $expect = @{}
+        if ($Confirmed) { $expect = @{ ExpectSource = $ExpectSource; ExpectActions = $ExpectActions } }
+        $rec = Invoke-CleanMgrRecovery -Confirmed:$Confirmed -Audit $audit -Phase 'Recover' @expect
     } finally { $audit.Dispose() }
     foreach ($a in @($rec.Actions)) {
         $line = "  [$($a.Action)] $($a.Path) ($($a.From))"
@@ -88,6 +101,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Recover') {
     if ($rec.Detail) { Write-Host "  $($rec.Detail)" }
     Write-Host "AUDIT=$(Join-Path $runDir 'audit.csv')"
     if (-not $Confirmed -and $rec.Status -eq 'Plan') {
+        Write-Host "RECOVERY_SOURCE=$($rec.Source)"
         Write-Host "RECOVERY_PLAN=$(@($rec.Actions | Where-Object { $_.Action -ne 'Keep' }).Count)"
         exit 0
     }

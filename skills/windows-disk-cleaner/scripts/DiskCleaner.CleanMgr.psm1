@@ -527,7 +527,11 @@ function Invoke-CleanMgrRecovery {
         [string]$LockName = 'Global\WindowsDiskCleaner-CleanMgr',
         [switch]$Confirmed,
         $Audit = $null,
-        [string]$Phase = 'Recover'
+        [string]$Phase = 'Recover',
+        # The Source and the number of non-Keep actions of the plan the user approved. With -Confirmed,
+        # a state that no longer matches them is refused and nothing is written.
+        [ValidateSet('Journal', 'Scan', IgnoreCase = $false)][string]$ExpectSource,
+        [ValidateRange(0, [int]::MaxValue)][int]$ExpectActions = -1
     )
     $name = Get-CleanMgrValueName
     if (-not $JournalPath) { $JournalPath = Get-CleanMgrJournalPath }
@@ -614,6 +618,18 @@ function Invoke-CleanMgrRecovery {
             $result.Status = 'Plan'
             $what = if ($todo) { "$todo change(s) planned from the $($result.Source.ToLowerInvariant()); run again with -Confirmed to apply them." } else { 'Nothing to recover.' }
             $result.Detail = (@($notes) + "Nothing was written. $what") -join ' '
+            return $result
+        }
+
+        # The plan the user approved must still be the plan: same source, same number of changes.
+        $sourceChanged = $PSBoundParameters.ContainsKey('ExpectSource') -and ($result.Source -cne $ExpectSource)
+        $countChanged = $PSBoundParameters.ContainsKey('ExpectActions') -and ($todo -ne $ExpectActions)
+        if ($sourceChanged -or $countChanged) {
+            $planned = @()
+            if ($PSBoundParameters.ContainsKey('ExpectSource')) { $planned += "source $ExpectSource" }
+            if ($PSBoundParameters.ContainsKey('ExpectActions')) { $planned += "$ExpectActions change(s)" }
+            $result.Status = 'Refused'
+            $result.Detail = (@($notes) + "The state changed since the plan (planned: $($planned -join ', '); now: source $($result.Source), $todo change(s)); nothing was written. Run the plan again (-RecoverCleanMgr without -Confirmed) and confirm the new plan.") -join ' '
             return $result
         }
 
