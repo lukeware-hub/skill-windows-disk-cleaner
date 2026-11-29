@@ -154,11 +154,18 @@ function Exit-CleanMgrLock {
     try { $Mutex.Dispose() } catch { }
 }
 
-function Read-CleanMgrJournal {
-    # Returns the journal entries as Restore-CleanMgrValue 'Previous' objects. Throws when the journal
-    # cannot be read or holds anything but valid handler names, so nothing is restored from it.
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$KeyRoot)
-    $j = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+function Read-CleanMgrJournalText {
+    # Reads the journal file as text. Throws when the file cannot be read (locked, access denied, I/O
+    # error); that is not the same as a journal with bad content and never leads to a scan.
+    param([Parameter(Mandatory)][string]$Path)
+    return [IO.File]::ReadAllText($Path)
+}
+
+function ConvertFrom-CleanMgrJournalText {
+    # Parses journal text into Restore-CleanMgrValue 'Previous' objects. Throws when the content is not
+    # a valid journal (bad JSON, no Entries, other slot, unknown kind, invalid handler name).
+    param([AllowEmptyString()][Parameter(Mandatory)][string]$Text, [Parameter(Mandatory)][string]$KeyRoot)
+    $j = $Text | ConvertFrom-Json -ErrorAction Stop
     if (-not $j -or -not $j.PSObject.Properties['Entries']) { throw 'journal has no Entries' }
     $jSlot = if ($j.PSObject.Properties['Slot']) { [string]$j.Slot } else { '' }
     if ($jSlot -ne (Get-CleanMgrSlot)) { throw "journal slot '$jSlot' is not $(Get-CleanMgrSlot)" }
@@ -185,6 +192,13 @@ function Read-CleanMgrJournal {
         [pscustomobject]@{ Handler = $h; Path = (Join-Path $KeyRoot $h); Exists = $existed; Value = $value; Kind = $kind }
     }
     return @($out)
+}
+
+function Read-CleanMgrJournal {
+    # Returns the journal entries as Restore-CleanMgrValue 'Previous' objects. Throws when the journal
+    # cannot be read or holds anything but valid handler names, so nothing is restored from it.
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$KeyRoot)
+    return @(ConvertFrom-CleanMgrJournalText -Text (Read-CleanMgrJournalText -Path $Path) -KeyRoot $KeyRoot)
 }
 
 function Get-SystemDriveFreeBytes {
@@ -492,14 +506,19 @@ function Invoke-CleanMgrRun {
 function Invoke-CleanMgrRecovery {
     # Guided recovery of StateFlags<slot> values left behind by a run that died (plan -> confirm).
     #   * A readable journal is the source (Source = Journal): each entry is restored or removed.
-    #   * Otherwise (no journal, or one that cannot be used) the handler keys are scanned (Source = Scan):
-    #     only a value of kind DWord with data 2 (what the skill writes) is removed; anything else is kept.
+    #   * Otherwise (no journal, or one whose content cannot be used) the handler keys are scanned
+    #     (Source = Scan): only a value of kind DWord with data 2 (what the skill writes) is removed;
+    #     anything else is kept. Once confirmed, an unusable journal is renamed to
+    #     <journal>.unusable-<yyyyMMdd-HHmmss> (kept as evidence), never deleted.
+    #   * A journal that exists but cannot be read (locked, access denied, I/O error) refuses the plan
+    #     and the confirmation (Status = Refused): it is kept and nothing is written.
     #   * Without -Confirmed it only returns the plan (Status = Plan) and writes nothing: no registry
     #     change, no journal or <journal>.tmp change, no audit line. It does not take the run lock
     #     either; when another run holds it, the plan says so and must be confirmed later.
     #   * With -Confirmed it takes the run lock (Refused when busy, nothing written), re-reads the state
     #     under the lock, applies the actions (restores first, audit lines after) and deletes the journal
-    #     and <journal>.tmp. Any failed action makes Status Error and keeps the journal.
+    #     (or renames an unusable one) and <journal>.tmp. Any failed action makes Status Error and keeps
+    #     the journal.
     # Returns @{ Status = Plan|Done|Error|Refused; Detail; Source = Journal|Scan;
     #            Actions = @({ Path; Action = Restore|Remove|Keep; From; To; Reason }) }.
     param(
@@ -536,11 +555,23 @@ function Invoke-CleanMgrRecovery {
     try {
         # Source: the journal when it can be used, otherwise a scan of every handler key.
         $entries = $null
+        $journalUnusable = $false
         if (Test-Path -LiteralPath $JournalPath -PathType Leaf) {
+            # Reading and parsing are separate: a journal that exists but cannot be read (locked by
+            # another process, access denied, I/O error) may hold the only record of the previous
+            # values, so recovery refuses instead of falling back to a scan.
             try {
-                $entries = @(Read-CleanMgrJournal -Path $JournalPath -KeyRoot $KeyRoot)
+                $text = Read-CleanMgrJournalText -Path $JournalPath
             } catch {
-                $notes.Add("Journal $JournalPath cannot be used ($(([string]$_.Exception.Message).TrimEnd('.', ' '))); planned from a scan of the $name values; the journal is deleted once confirmed.")
+                $result.Status = 'Refused'
+                $result.Detail = (@($notes) + "Journal $JournalPath exists but could not be read ($(([string]$_.Exception.Message).TrimEnd('.', ' '))); it may be locked by another program. It was kept and nothing was written. Close the other program or wait, then try again.") -join ' '
+                return $result
+            }
+            try {
+                $entries = @(ConvertFrom-CleanMgrJournalText -Text $text -KeyRoot $KeyRoot)
+            } catch {
+                $journalUnusable = $true
+                $notes.Add("Journal $JournalPath cannot be used ($(([string]$_.Exception.Message).TrimEnd('.', ' '))); planned from a scan of the $name values; once confirmed, the journal is kept as $JournalPath.unusable-<date-time>.")
             }
         }
         $actions = [System.Collections.Generic.List[object]]::new()
@@ -615,13 +646,28 @@ function Invoke-CleanMgrRecovery {
             $result.Detail = "Recovery failed: $($failed -join '; ').$kept"
             return $result
         }
-        try { if (Test-Path -LiteralPath $JournalPath -PathType Leaf) { Remove-Item -LiteralPath $JournalPath -Force -ErrorAction Stop } } catch {
-            $result.Status = 'Error'
-            $result.Detail = "Every value was recovered, but the journal $JournalPath could not be removed ($($_.Exception.Message))."
-            return $result
+        $keptAs = ''
+        if ($journalUnusable) {
+            # An unusable journal is evidence of what went wrong: it is renamed, never deleted.
+            try {
+                $keptAs = "$JournalPath.unusable-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+                if ([IO.File]::Exists($keptAs) -or [IO.Directory]::Exists($keptAs)) { throw "$keptAs already exists" }
+                [IO.File]::Move($JournalPath, $keptAs)
+            } catch {
+                $result.Status = 'Error'
+                $result.Detail = "Every value was recovered, but the unusable journal $JournalPath could not be renamed ($(([string]$_.Exception.Message).TrimEnd('.', ' ')))."
+                return $result
+            }
+        } else {
+            try { if (Test-Path -LiteralPath $JournalPath -PathType Leaf) { Remove-Item -LiteralPath $JournalPath -Force -ErrorAction Stop } } catch {
+                $result.Status = 'Error'
+                $result.Detail = "Every value was recovered, but the journal $JournalPath could not be removed ($($_.Exception.Message))."
+                return $result
+            }
         }
         $result.Status = 'Done'
         $result.Detail = "$todo change(s) applied from the $($result.Source.ToLowerInvariant()); $(@($actions).Count - $todo) value(s) kept."
+        if ($keptAs) { $result.Detail += " The unusable journal was kept as $keptAs." }
         return $result
     } finally {
         Exit-CleanMgrLock -Mutex $lock

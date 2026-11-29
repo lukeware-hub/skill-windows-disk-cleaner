@@ -713,8 +713,30 @@ Describe 'CleanMgr journal and lock' {
             Get-Flag 'Fake Handler One' | Should -Be 2
             Get-Bytes $journal | Should -Be $before
         }
-        It 'removes only the DWORD 2 value with -Confirmed and deletes the unusable journal' {
+        It 'refuses plan and confirm while the journal exists but cannot be read, and keeps it' {
+            Write-KilledRunState
+            $before = Get-Bytes $journal
+            # Another process holds the journal open with no sharing: reading it fails with a sharing violation.
+            $fs = [IO.File]::Open($journal, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+            try {
+                $p = Invoke-CleanMgrRecovery -KeyRoot $keyRoot -JournalPath $journal -LockName $lock
+                $c = Invoke-CleanMgrRecovery -KeyRoot $keyRoot -JournalPath $journal -LockName $lock -Confirmed
+            } finally { $fs.Dispose() }
+            foreach ($r in $p, $c) {
+                $r.Status | Should -Be 'Refused'
+                $r.Detail | Should -Match 'could not be read'
+                $r.Detail | Should -Match 'try again'
+                $r.Detail | Should -Match 'nothing was written'
+                @($r.Actions).Count | Should -Be 0
+            }
+            Get-Bytes $journal | Should -Be $before
+            Get-Flag 'Active Setup Temp Folders' | Should -Be 2
+            Get-Flag 'Fake Handler One' | Should -Be 2
+            @(Get-ChildItem -LiteralPath $jdir -Filter '*.unusable-*').Count | Should -Be 0
+        }
+        It 'removes only the DWORD 2 value with -Confirmed and keeps the unusable journal under a new name' {
             Write-ScanState
+            $jbytes = Get-Bytes $journal
             $dir = New-TestRoot
             try {
                 $csv = Join-Path $dir 'audit.csv'
@@ -737,6 +759,11 @@ Describe 'CleanMgr journal and lock' {
             Get-Flag 'QWord Handler' | Should -Be 2
             Get-FlagKind 'QWord Handler' | Should -Be ([Microsoft.Win32.RegistryValueKind]::QWord)
             Test-Path -LiteralPath $journal | Should -BeFalse
+            $kept = @(Get-ChildItem -LiteralPath $jdir -Filter 'cleanmgr-stateflags-journal.json.unusable-*')
+            $kept.Count | Should -Be 1
+            $kept[0].Name | Should -Match '^cleanmgr-stateflags-journal\.json\.unusable-\d{8}-\d{6}$'
+            Get-Bytes $kept[0].FullName | Should -Be $jbytes
+            $r.Detail | Should -Match ([regex]::Escape($kept[0].FullName))
         }
         It 'plans nothing and confirms Done when there is no journal and no value' {
             $r = Invoke-CleanMgrRecovery -KeyRoot $keyRoot -JournalPath $journal -LockName $lock
