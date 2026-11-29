@@ -124,11 +124,26 @@ package stays under the critical `Packages` root):
   nothing written. `-DryRun` and the recovery plan take no lock.
 - Refusals about the journal end with `To recover: run Invoke-DiskCleanup.ps1 -RecoverCleanMgr to see
   the plan, then again with -Confirmed.`
-- Recovery: `Invoke-DiskCleanup.ps1 -RecoverCleanMgr [-Confirmed]` (admin only). `Source Journal`
+- Recovery: `Invoke-DiskCleanup.ps1 -RecoverCleanMgr` plans; `-RecoverCleanMgr -Confirmed
+  -ExpectSource <Journal|Scan> -ExpectActions <n>` applies (admin only). `Source Journal`
   restores the journal's values; `Source Scan` (no usable journal) removes only `StateFlags<NNNN>`
-  values of kind DWord with data 2 and keeps anything else. It prints one line per action, then
-  `RECOVERY_PLAN=<n>` or `RECOVERY_RESULT=<Status>`. Without `-Confirmed` nothing is written. The
+  values of kind DWord with data 2 and keeps anything else. A DWORD 2 left on a non-approved handler
+  is in the plan only with `Source Scan`; after a `Source Journal` recovery the plan is run again. It
+  prints one line per action, then `RECOVERY_SOURCE=<Journal|Scan>` and `RECOVERY_PLAN=<n>`, or
+  `RECOVERY_RESULT=<Status>`. Without `-Confirmed` nothing is written. `-Confirmed` without both
+  expect values is refused by the script; a recomputed source or number of non-Keep actions that
+  differs from them is `Refused` with nothing written (the state changed since the plan). A usable
   journal is deleted only when every action succeeded.
+- Journal read vs. parse: a journal that exists but cannot be read (locked, access denied, I/O error)
+  makes recovery `Refused` in plan and confirm mode, journal untouched, nothing written. Only bad
+  content (JSON, Entries, slot, kind, handler name) leads to `Source Scan`; a confirmed scan renames
+  that journal to `<journal>.unusable-<yyyyMMdd-HHmmss>` (kept as evidence, named in the detail).
+- A directory at the journal path refuses runs (also `-DryRun`) and recovery with `journal path is a
+  directory: <path>; remove it by hand`; it is never deleted automatically.
+- A journal entry whose handler key no longer exists: no previous value -> done (nothing to remove);
+  a previous value -> error. Keys are never recreated. Same rule for the orphan branch and recovery.
+- Known limitation: the journal lives in the running user's `%LOCALAPPDATA%`, while the lock and the
+  `HKLM` values are machine-wide; a run from another admin account does not see that journal.
 - Analysis: a leftover journal adds the report-only row `CM-JOURNAL` (Windows Update, Attention) with
   the journal path and the recovery hint.
 - `-DryRun` prints `would run: cleanmgr /sagerun:<NNNN> (handlers: ...)` and writes nothing.

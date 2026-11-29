@@ -73,7 +73,7 @@ the disk still goes through survey + estimate + confirmation.
 | `detalhar <id>` | Explain the item: path, size, files, risk, note, top sub-folders (read-only). |
 | `pasta <caminho>[, <caminho>]` | Survey only those paths (`-SkipBuiltIn -CustomPath`). |
 | `status` | Progress of a running survey/cleanup, or the latest run folder. |
-| `recuperar cleanmgr`, `recover cleanmgr` | Run `Invoke-DiskCleanup.ps1 -RecoverCleanMgr` (plan only), show the actions as a plain-language table, confirm with `AskUserQuestion` naming each action, then run `-RecoverCleanMgr -Confirmed`. See "Recovering a refused cleanmgr run". |
+| `recuperar cleanmgr`, `recover cleanmgr` | Run `Invoke-DiskCleanup.ps1 -RecoverCleanMgr` (plan only), show the actions as a plain-language table, confirm with `AskUserQuestion` naming each action, then run `-RecoverCleanMgr -Confirmed -ExpectSource <RECOVERY_SOURCE> -ExpectActions <RECOVERY_PLAN>`. See "Recovering a refused cleanmgr run". |
 | `relatório`, `report` | Re-show the latest `report.md` / `result.json` from `%LOCALAPPDATA%\WindowsDiskCleaner\runs`. |
 | anything else | Treat as a natural-language request under this skill. |
 
@@ -274,22 +274,41 @@ run it with `run_in_background`.
 A `CleanMgr` run can be refused with a detail that ends in `To recover: run Invoke-DiskCleanup.ps1
 -RecoverCleanMgr to see the plan, then again with -Confirmed.` That happens when an orphaned journal cannot be
 restored or used (unparsable, from another slot, unknown value kind). A `StateFlags0651` left set on a
-non-approved handler also refuses a run (without the recovery hint); recovery plans its removal only when the value is DWORD 2. Any other value is kept: tell the user which handler holds it and that they must clear it themselves, because the run stays refused until then. The analysis also shows a report-only `CM-JOURNAL` row when the journal file exists
+non-approved handler also refuses a run (without the recovery hint). Recovery plans the removal of that
+value only with `Source Scan` (no usable journal) and only when it is DWORD 2; with a usable journal
+(`Source Journal`) the plan holds only the journal's own entries, so that value is not in it. After a
+`Source Journal` recovery, run the plan again: it now scans and shows the leftover value. Any value
+that is not DWORD 2 is kept: tell the user which handler holds it and that they must clear it themselves,
+because the run stays refused until then. The analysis also shows a report-only `CM-JOURNAL` row when the journal file exists
 (an earlier cleanmgr run did not finish). Recovery needs an elevated shell.
 
 1. Plan (writes nothing, takes no lock):
    `pwsh -NoProfile -Command "& '$s\Invoke-DiskCleanup.ps1' -RecoverCleanMgr"`.
    It prints one line per action (`[Restore]`, `[Remove]` or `[Keep]`), the `Source` and ends with
-   `RECOVERY_PLAN=<n>` (the number of Restore/Remove actions). `Source Journal` restores the values the
+   `RECOVERY_SOURCE=<Journal|Scan>` and `RECOVERY_PLAN=<n>` (the number of Restore/Remove actions).
+   Keep both values: the confirmation needs them. `Source Journal` restores the values the
    journal saved. `Source Scan` (no usable journal) removes only `StateFlags0651` values of kind DWORD
    with data 2 (what the disk cleaner writes) and keeps every other value (`[Keep]`). When another run
    holds the lock the plan says so; confirm later.
+   If the plan prints `RECOVERY_RESULT=Refused` (exit 1) instead, nothing was planned or written. Show
+   the detail line in plain language, do not confirm anything, and suggest the fix it names: a journal
+   that exists but cannot be read (another program has it open) means close that program or wait, then
+   run the plan again; a directory at the journal path must be removed by hand; a busy lock or an
+   unreadable handler key means try again after the other run ends.
 2. Show the actions as a plain-language table (handler, what is there now, what will happen).
 3. Ask with `AskUserQuestion`, naming each action ("Restaurar ... para ...", "Remover o valor DWORD 2 de ...").
    `RECOVERY_PLAN=0` means nothing to do: say so and do not ask.
-4. Only after an explicit "yes": `pwsh -NoProfile -Command "& '$s\Invoke-DiskCleanup.ps1' -RecoverCleanMgr -Confirmed"`.
-   It prints `RECOVERY_RESULT=<Status>` (`Done` on success). The journal (and a stale `<journal>.tmp`)
-   is deleted only when every action succeeded (a stale `.tmp` always goes); on any error it is kept, so report it and run the plan again.
+4. Only after an explicit "yes", with the two values the approved plan printed:
+   `pwsh -NoProfile -Command "& '$s\Invoke-DiskCleanup.ps1' -RecoverCleanMgr -Confirmed -ExpectSource <RECOVERY_SOURCE> -ExpectActions <RECOVERY_PLAN>"`.
+   `-Confirmed` without both is refused and nothing runs. When the source or the number of changes
+   differs from the plan (the state changed since), it prints `RECOVERY_RESULT=Refused` and writes
+   nothing: run the plan again and ask again. It prints `RECOVERY_RESULT=<Status>` (`Done` on success).
+   A usable journal (and a stale `<journal>.tmp`) is deleted only when every action succeeded (a stale
+   `.tmp` always goes); on any error it is kept, so report it and run the plan again. A journal whose
+   content cannot be used is never deleted: after a confirmed `Source Scan` recovery it is renamed to
+   `<journal>.unusable-<yyyyMMdd-HHmmss>` (the detail names it) and kept as evidence. A journal entry
+   whose handler key no longer exists is done when it had no previous value and an error when it had
+   one; the key is never recreated.
 
 Never combine `-RecoverCleanMgr` with plan parameters (`-PlanPath`, `-Approve`, ...). It audits to a
 `runs\<timestamp>-recover\audit.csv`.
@@ -518,9 +537,15 @@ Give the paths of `audit.csv`, `report.md` and `result.json`.
   mutex (`Global\WindowsDiskCleaner-CleanMgr`) refuses a second run, and nothing is written for it.
   `-DryRun` and the recovery plan take no lock and write nothing. Only a journal for slot 0651 with
   known value kinds is ever used for a restore.
-  `-RecoverCleanMgr -Confirmed` (admin only) removes only the journal's own restores or, with no usable
-  journal, `StateFlags0651` values of kind DWORD 2; any other value is kept. Without `-Confirmed` it
-  changes nothing.
+  `-RecoverCleanMgr -Confirmed -ExpectSource <Journal|Scan> -ExpectActions <n>` (admin only) applies
+  only the journal's own restores or, with no usable journal, removes `StateFlags0651` values of kind
+  DWORD 2; any other value is kept. It is refused, with nothing written, when the source or the number
+  of changes differs from the approved plan, when the journal exists but cannot be read (locked), or
+  when the journal path is a directory (never deleted automatically). An unusable journal is renamed
+  to `<journal>.unusable-<yyyyMMdd-HHmmss>`, never deleted. A missing handler key is never recreated.
+  Without `-Confirmed` it changes nothing.
+  Known limitation: the journal lives in the running user's `%LOCALAPPDATA%`, while the lock and the
+  `HKLM` values are machine-wide, so a run from another admin account does not see that journal.
   It refuses to run when a handler that was not approved already has `StateFlags0651`, or when any
   handler key under `VolumeCaches` cannot be read for that check. Handler names come from the catalog, never from `plan.json`.
   Every write/restore is logged in `audit.csv` (`RegistrySet` / `RegistryRestore`). The cleanmgr
