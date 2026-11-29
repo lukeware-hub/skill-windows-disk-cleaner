@@ -13,7 +13,7 @@ Current version: **0.4.0**. See [CHANGELOG.md](CHANGELOG.md).
 - Browser and app caches (Chrome, Edge, Brave, Firefox, Teams, Discord, VS Code)
 - Developer caches: npm, npx, pip, yarn, NuGet, pnpm, Playwright browsers, Cypress, Gradle, and (through each tool's own command) uv, npm, Go build cache, Go module cache, pnpm store
 - Leftovers in your profile folder (`C:\Users\<you>`): orphaned `.claude.json` temp copies and old loose scratch files left by agents and scripts
-- Windows junk (no-impact rule, new items only): old Windows setup/update/debug logs, temp folders of Windows services, Remote Desktop cache, troubleshooter and disc-burn leftovers, Store app web cache/temp, and the native Disk Cleanup handlers `Windows Upgrade Log Files` and `Temporary Setup Files`
+- Windows junk (no-impact rule, new items only): old Windows setup/update/debug logs, temp folders of Windows services, Remote Desktop cache, troubleshooter and disc-burn leftovers, Store app web cache/temp, and the native Disk Cleanup handler `Active Setup Temp Folders` ("Temporary Setup Files": leftovers in `msdownld.tmp` of setup programs that are no longer running)
 - The skill's own old run logs
 - Custom folders you point to, including git repositories and worktrees (checked first: protection, symlinks, running programs, services, unsaved git work)
 - Docker Desktop: stopped containers, unused images and build cache (local `desktop-linux` context only), plus long-idle local k3d/kind clusters
@@ -200,13 +200,15 @@ The skill never edits `.wslconfig` or `settings-store.json`. A full reset (Docke
 
 ## Safety
 
-- Never deleted: `C:\Windows` (except Temp, Update downloads, dumps and old logs), Program Files, boot and recovery, registry hives, `pagefile.sys`, `hiberfil.sys`, credentials, `.ssh`, `.gnupg`, cloud CLI configs and personal data without approval.
+- Never deleted: `C:\Windows` (except Temp, Update downloads, dumps, old logs and the restricted Windows junk folders below), Program Files, boot and recovery, registry hives, `pagefile.sys`, `hiberfil.sys`, credentials, `.ssh`, `.gnupg`, cloud CLI configs and personal data without approval.
 - The profile root is touched only by `USR-ATOMICTMP` and `USR-ROOTSCRATCH`: loose files, fixed name patterns, fixed keep-list, no sub-folders.
 - Symlinks and junctions are never followed or deleted.
 - Every file is checked right before deletion. A file outside its approved root aborts the whole run.
 - Files in use, read-only and access-denied files are skipped, never forced. One narrow exception: read-only files inside the `.git` folder of a git item you approved by name (logged as `ClearReadOnly`). No ownership changes, no service stops, no process kills (only an approved virtual disk compaction stops Docker Desktop gracefully and runs `wsl --shutdown`).
 - Temp files only if older than 24 h, Windows Update downloads older than 10 days, logs older than 30 days, profile-root scratch files and old run logs older than 7 days.
-- Windows components use native tools only: `Clear-RecycleBin`, `Delete-DeliveryOptimizationCache`, `DISM /StartComponentCleanup` (never `/ResetBase`). Developer caches with their own clean command use that command.
+- Windows junk folders are pattern-restricted: service temp folders (`ServiceProfiles\LocalService` / `NetworkService` and `config\systemprofile` `AppData\Local\Temp`, files older than 24 h), nine `Windows\Logs` sub-folders and `Panther` (`*.log *.etl *.txt`, plus `*.cab` in `Logs`, older than 30 days; Panther `*.xml` never), rotated `setupapi.*.log` directly in `Windows\INF` and `*.log *.bak` directly in `Windows\Debug` (older than 30 days), and in each profile only `Packages\*\AC\INetCache`, `AC\Temp` and `TempState` of non-system Store apps (files older than 24 h; folders kept). The same limits apply to custom paths.
+- The registry is never edited, with one exception: an approved `CM-SETUPTMP` run (admin only) writes `StateFlags0651` under the approved Disk Cleanup handler, journals the previous value first, and always restores it afterwards (a run killed midway is restored by the next run from the journal). It refuses to run if another handler already carries that value or if any handler key cannot be read.
+- Windows components use native tools only: `Clear-RecycleBin`, `Delete-DeliveryOptimizationCache`, `DISM /StartComponentCleanup` (never `/ResetBase`), `cleanmgr /sagerun`. Developer caches with their own clean command use that command.
 - Anything that would lose unsaved git work is flagged `WORK WILL BE LOST:` and needs approval by name.
 
 ## Script reference

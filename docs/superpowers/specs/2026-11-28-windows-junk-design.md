@@ -19,8 +19,9 @@ read: rotated/old logs, temp files of finished processes, caches that are not us
 
 - Add built-in catalog items for Windows junk the skill does not cover today, each one passing the
   no-impact rule (table below).
-- Add a native method `CleanMgr` for the two Disk Cleanup handlers that only remove leftovers
-  (`Windows Upgrade Log Files`, `Temporary Setup Files`).
+- Add a native method `CleanMgr` for the Disk Cleanup handler that only removes leftovers
+  (`Active Setup Temp Folders`, shown by Windows as "Temporary Setup Files": `*.tmp` in
+  `msdownld.tmp` left by setup programs that are no longer running).
 - Keep today's guarantees: survey -> estimate -> explicit confirmation, protection lists,
   symlink/junction guard, per-file gate, audit log, files in use skipped, never forced.
 - Write the no-impact rule into `SKILL.md` and the catalog header as the admission test for every
@@ -37,6 +38,8 @@ read: rotated/old logs, temp files of finished processes, caches that are not us
 | Disk Cleanup: `Previous Installations`, `Device Driver Packages`, `Windows ESD installation files` | Removes rollback, driver rollback, and the local image used by "Reset this PC". |
 | Disk Cleanup: `Update Cleanup` | Same job as the existing DISM item; can remove the ability to uninstall updates. |
 | Disk Cleanup: `Downloaded Program Files` | Holds installed ActiveX controls that apps may load. |
+| Disk Cleanup: `Windows Upgrade Log Files` (was `CM-UPGLOGS`) | Windows' own description: deleting them makes setup problems harder to troubleshoot; no age limit. Loses diagnosis. `WIN-LOGS` / `WIN-PANTHER` already cover old setup logs with a 30-day minimum. |
+| Disk Cleanup key `Temporary Setup Files` (`setupcln.dll`) | Despite its key name, this is Windows upgrade staging ("Temporary Windows installation files"), not setup leftovers. The leftovers handler is `Active Setup Temp Folders`. |
 | Event log clearing, `Installer\$PatchCache$`, `SoftwareDistribution\DataStore`, Defender folders, font cache, `WinSxS` files, restore points, recent items / jump lists, cookies | Break repair, uninstall, update history, protection, backups or user state. |
 
 Existing items of the skill are **not** changed by this design: the user decided the no-impact
@@ -92,18 +95,25 @@ package stays under the critical `Packages` root):
 
 ## New native method: `CleanMgr`
 
-- Catalog list (fixed): `CM-UPGLOGS` = handler `Windows Upgrade Log Files` (Safe),
-  `CM-SETUPTMP` = handler `Temporary Setup Files` (Safe). Offered only when the handler key exists
-  under `HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches`.
+- Catalog list (fixed): `CM-SETUPTMP` = handler `Active Setup Temp Folders` (Safe; folder
+  `msdownld.tmp`, `*.tmp`). Offered only when the handler key exists under
+  `HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches`. The machinery stays
+  generic (any number of catalog handlers, one run).
 - Size: the estimate shows "gain unknown" (`unknown (cleanmgr)`), measured by the system-drive
-  free-space delta afterwards (same as `ComponentStore`). Decided during implementation: the known
-  folders (`$WINDOWS.~BT` logs, `Logs\MoSetup`, Panther) overlap `WIN-LOGS` / `WIN-PANTHER`, so
-  measuring them would count the same bytes twice.
+  free-space delta afterwards (same as `ComponentStore`): cleanmgr does not report what it would
+  free.
 - Cleanup (admin only): writes `StateFlags<NNNN>` (DWORD 2) only under the approved handlers' keys
   with a fixed skill-owned slot, runs `cleanmgr.exe /sagerun:<NNNN>` once for all approved `CM-*`
   items, waits (never killed; a long timeout reports and leaves it), then in a `finally` block
   restores the previous value or removes the value it created. Refused when any non-approved handler
-  already has `StateFlags<NNNN>` set. Every registry write/restore is logged in `audit.csv`
+  already has `StateFlags<NNNN>` set, and also when that check cannot read the key root, any handler
+  key or its value names, or reads fewer handler keys than the key root holds (fails closed).
+- Journal: before any write, the previous state of each value (handler, existed, kind, data) is
+  saved to `cleanmgr-stateflags-journal.json` in the skill data folder; a journal that cannot be
+  written refuses the run. It is removed once every value is restored. A run killed before its
+  `finally` leaves the journal: the next run restores those values first (`RegistryRestore`, reason
+  `orphaned journal`) and removes it before anything else; a journal it cannot use refuses the run and
+  is kept. `-DryRun` only reports an orphaned journal. Every registry write/restore is logged in `audit.csv`
   (`RegistrySet` / `RegistryRestore`). `FreedBytes` = system-drive free-space delta.
 - `-DryRun` prints `would run: cleanmgr /sagerun:<NNNN> (handlers: ...)` and writes nothing.
 - Handler names come from the catalog at cleanup time, never from `plan.json`.
@@ -116,7 +126,11 @@ package stays under the critical `Packages` root):
   `setupapi.*.log` older than 30 days.
 - `Packages` stays a critical root; only `AC\INetCache`, `AC\Temp`, `TempState` of non-denylisted
   packages are allowed. Wildcard segments are matched per path segment, never as a prefix.
-- System items without admin show as "skipped: needs an elevated shell", not dropped.
+- System items without admin: shown as report-only "Skipped: needs an elevated shell." when the
+  folder exists but cannot be read; folders whose existence cannot be checked without admin (for
+  example under `ServiceProfiles` or `config\systemprofile`) are not listed.
+- The `Packages` allowlist entries delete files only; their folders (app-created `INetCache` buckets)
+  are never removed, even when empty.
 
 ## Constraints
 

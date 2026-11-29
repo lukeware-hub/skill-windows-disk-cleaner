@@ -133,7 +133,8 @@ Também funciona em linguagem natural: "limpar disco", "liberar espaço", "C: ch
 Nunca apagados: C:\Windows (exceto Temp/Update/dumps/logs e as pastas de lixo listadas),
 Program Files, boot e recuperação, pagefile/hiberfil, credenciais, .ssh e dados pessoais
 sem aprovação. O registro nunca é editado, exceto o valor StateFlags0651 do Disk Cleanup
-(sempre restaurado). Itens novos do Windows nunca apagam nada que afete o Windows ou um app.
+(sempre restaurado; o valor anterior fica num diário, então até uma execução interrompida é
+desfeita na próxima). Itens novos do Windows nunca apagam nada que afete o Windows ou um app.
 Nunca editados: configurações do Docker Desktop e o .wslconfig.
 Logs de auditoria: %LOCALAPPDATA%\WindowsDiskCleaner\runs\<data>\
 ```
@@ -151,7 +152,7 @@ the symlink/junction guard and the audit log; ad-hoc commands bypass all of that
 | `scripts/DiskCleaner.Common.psm1` | Safety layer: protection lists, per-file gate, safe walker, measurement, deletion work unit, empty-folder removal, git state, native dev-cache tools, audit log. |
 | `scripts/DiskCleaner.Targets.ps1` | Built-in catalog of cleanup targets (edit here to add targets). |
 | `scripts/DiskCleaner.Containers.psm1` | Docker Desktop + WSL: local-context guard, cluster detection, WSL inside cleanup, VHDX compaction. |
-| `scripts/DiskCleaner.CleanMgr.psm1` | Native Disk Cleanup (`CleanMgr` method): the only place that writes the registry (`StateFlags0651`, restored) and the only place that starts `cleanmgr.exe`. |
+| `scripts/DiskCleaner.CleanMgr.psm1` | Native Disk Cleanup (`CleanMgr` method): the only place that writes the registry (`StateFlags0651`, journaled and restored) and the only place that starts `cleanmgr.exe`. |
 
 Run output lands in `%LOCALAPPDATA%\WindowsDiskCleaner\runs\<timestamp>\` unless `-OutDir` is given.
 
@@ -227,14 +228,17 @@ uninstall or diagnose, or a component an app loads. Junk is only what Windows an
 read: rotated/old logs, temp files of finished processes, caches that are not used for state. This
 is the admission test for every `WIN-*` / `CM-*` item; an item that cannot pass it is not added (so
 never propose Prefetch, archived event logs, `IconCache.db`, Store app `LocalCache`, or Disk Cleanup
-handlers such as Previous Installations, Device Driver Packages, Update Cleanup). It applies only to
+handlers such as Previous Installations, Device Driver Packages, Update Cleanup, Windows Upgrade Log
+Files). It applies only to
 these new items: existing items (`SYS-*`, `USR-*`, `DEV-*`, ...) keep their own warnings and
 confirmation flow.
 
 #### Built-in items added in 0.4.0 (Windows junk)
 
-Present them to the user grouped as "Lixo do Windows". Without an elevated shell the System-scope
-items appear as report-only rows ("Skipped: needs an elevated shell."), not dropped.
+Present them to the user grouped as "Lixo do Windows". Without an elevated shell, a System-scope
+item whose folder exists but cannot be read is shown as a report-only row ("Skipped: needs an
+elevated shell."); folders whose existence cannot be checked without admin (for example under
+`ServiceProfiles` or `config\systemprofile`) are not listed at all.
 
 | Key | Method | Risk | What it does |
 |---|---|---|---|
@@ -247,14 +251,16 @@ items appear as report-only rows ("Skipped: needs an elevated shell."), not drop
 | `WIN-ELEVDIAG` | Files (each profile) | Safe | `AppData\Local\ElevatedDiagnostics`: leftovers of finished troubleshooters, older than 24 h. |
 | `WIN-BURN` | Files (each profile) | Safe | `Microsoft\Windows\Burn\Burn`: files staged for a disc burn that never happened, older than 24 h. |
 | `WIN-STORETEMP` | Files (each profile) | Attention | Store apps: only `AC\INetCache`, `AC\Temp` and `TempState` of each package, older than 24 h; never `LocalCache`, `LocalState` or settings. Denylisted system packages are not listed. Close the app for the full effect. |
-| `CM-UPGLOGS` | CleanMgr | Safe | Native Disk Cleanup handler `Windows Upgrade Log Files`. |
-| `CM-SETUPTMP` | CleanMgr | Safe | Native Disk Cleanup handler `Temporary Setup Files`. |
+| `CM-SETUPTMP` | CleanMgr | Safe | Native Disk Cleanup handler `Active Setup Temp Folders` (shown by Windows as "Temporary Setup Files"): files left in `msdownld.tmp` by setup programs that are no longer running. |
+
+Not offered: the handler `Windows Upgrade Log Files` (it removes the logs Windows uses to troubleshoot
+setup problems, with no age limit; `WIN-LOGS` / `WIN-PANTHER` cover old setup logs after 30 days),
+and the handler key named `Temporary Setup Files` (`setupcln.dll`, Windows upgrade staging).
 
 `CleanMgr` items are offered only when the handler key exists under
 `HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches`, and need an elevated shell.
-Their estimate shows the gain as `unknown (cleanmgr)`: the real gain is the system-drive free-space
-delta measured after the run (their folders overlap `WIN-LOGS` / `WIN-PANTHER`, so measuring them
-would count the same bytes twice). The cleanup runs `cleanmgr.exe /sagerun:0651` once for all
+Their estimate shows the gain as `unknown (cleanmgr)`: cleanmgr does not report what it would free,
+so the real gain is the system-drive free-space delta measured after the run. The cleanup runs `cleanmgr.exe /sagerun:0651` once for all
 approved `CM-*` items. Tell the user cleanmgr may show its own progress window and can take a while;
 run it with `run_in_background`.
 
@@ -427,6 +433,8 @@ Give the paths of `audit.csv`, `report.md` and `result.json`.
   denylisted system packages (`Microsoft.AAD.BrokerPlugin_*`, `ShellExperienceHost`,
   `StartMenuExperienceHost`, `CloudExperienceHost`, `WindowsStore`, `MicrosoftWindows.Client.*`,
   `Search`, `LockApp`, `SecHealthUI`, ...; full list in `Get-StorePackageDenyList`) stay protected.
+  The `Packages` entries only delete files: their folders (app-created `INetCache` buckets) are never
+  removed, even when empty (`KeepDirs`).
 - **User data** (profile root, Desktop, Documents, Downloads, Pictures, Videos, Music, OneDrive,
   source/repos...) is never Safe; only deleted when the user approved that exact custom item. Narrow
   exceptions: the two `RootFilesOnly` items (loose files in the exact profile root, non-recursive,
@@ -469,8 +477,12 @@ Give the paths of `audit.csv`, `report.md` and `result.json`.
 - **The registry is never edited, except one value:** an approved `CleanMgr` run (admin only) writes
   `StateFlags0651` (DWORD 2) under the approved handlers' keys of `VolumeCaches`, runs
   `cleanmgr.exe /sagerun:0651` once, and in a `finally` block puts back the previous value or removes
-  the one it created, also when cleanmgr fails. It refuses to run when a handler that was not
-  approved already has `StateFlags0651`. Handler names come from the catalog, never from `plan.json`.
+  the one it created, also when cleanmgr fails. Before any write the previous values are saved in a
+  journal (`cleanmgr-stateflags-journal.json` in the skill data folder); if the run is killed before
+  its `finally`, the next run restores them from the journal first (`RegistryRestore`, reason
+  `orphaned journal`) and then removes it. A journal that cannot be written or used refuses the run.
+  It refuses to run when a handler that was not approved already has `StateFlags0651`, or when any
+  handler key under `VolumeCaches` cannot be read for that check. Handler names come from the catalog, never from `plan.json`.
   Every write/restore is logged in `audit.csv` (`RegistrySet` / `RegistryRestore`). The cleanmgr
   process is never killed (a 2-hour timeout reports and leaves it). `-DryRun` prints
   `would run: cleanmgr /sagerun:0651 (handlers: ...)` and writes nothing.
@@ -482,7 +494,7 @@ Give the paths of `audit.csv`, `report.md` and `result.json`.
 - Native mechanisms only for Windows components: `Clear-RecycleBin`, `Delete-DeliveryOptimizationCache`,
   `DISM /Online /Cleanup-Image /StartComponentCleanup` (never `/ResetBase`), `Optimize-VHD` /
   `diskpart compact vdisk` for virtual disks (compacted, never deleted), and the Disk Cleanup handlers
-  `Windows Upgrade Log Files` / `Temporary Setup Files` through `cleanmgr.exe /sagerun`.
+  handler `Active Setup Temp Folders` through `cleanmgr.exe /sagerun`.
 - Every analysed item and every file action is written to `audit.csv`
   (`Timestamp,Phase,TargetId,Path,SizeBytes,Risk,Action,Result,Reason`).
 
