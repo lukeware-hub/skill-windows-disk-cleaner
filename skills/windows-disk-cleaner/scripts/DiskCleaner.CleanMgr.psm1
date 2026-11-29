@@ -141,13 +141,18 @@ function Read-CleanMgrJournal {
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$KeyRoot)
     $j = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
     if (-not $j -or -not $j.PSObject.Properties['Entries']) { throw 'journal has no Entries' }
+    $jSlot = if ($j.PSObject.Properties['Slot']) { [string]$j.Slot } else { '' }
+    if ($jSlot -ne (Get-CleanMgrSlot)) { throw "journal slot '$jSlot' is not $(Get-CleanMgrSlot)" }
     $out = foreach ($e in @($j.Entries)) {
         $h = [string]$e.Handler
         if (-not (Test-CleanMgrHandlerName $h)) { throw "journal names an invalid handler: '$h'" }
         $existed = [bool]$e.Existed
         $kind = $null; $value = $null
         if ($existed) {
-            $kind = [Microsoft.Win32.RegistryValueKind]([string]$e.Kind)
+            $kind = [Microsoft.Win32.RegistryValueKind]::None
+            if (-not [Enum]::TryParse([Microsoft.Win32.RegistryValueKind], [string]$e.Kind, $false, [ref]$kind)) {
+                throw "journal holds an unknown value kind '$([string]$e.Kind)' for $h"
+            }
             $value = switch ($kind) {
                 'DWord' { [int]$e.Data }
                 'QWord' { [int64]$e.Data }
@@ -227,6 +232,7 @@ function Invoke-CleanMgrRun {
     $Handlers = @($Handlers | Where-Object { $_ } | Select-Object -Unique)
     $list = $Handlers -join ', '
     if (-not $JournalPath) { $JournalPath = Get-CleanMgrJournalPath }
+    $recoverHint = 'To recover: run Invoke-DiskCleanup.ps1 -RecoverCleanMgr to see the plan, then again with -Confirmed.'
 
     # One run at a time: a second run would treat the first run's live journal as orphaned and journal
     # its DWORD 2 values as "previous". -DryRun writes nothing and does not take the lock.
@@ -262,30 +268,31 @@ function Invoke-CleanMgrRun {
                     $orphans = @(Read-CleanMgrJournal -Path $JournalPath -KeyRoot $KeyRoot)
                 } catch {
                     $result.Status = 'Refused'
-                    $result.Detail = "Orphaned journal $JournalPath cannot be used ($($_.Exception.Message)); it was kept and nothing was written. Check the $name values by hand."
+                    $result.Detail = "Orphaned journal $JournalPath cannot be used ($($_.Exception.Message)); it was kept and nothing was written. $recoverHint"
                     return $result
                 }
                 $failed = @()
                 $outcomes = foreach ($p in $orphans) {
                     try {
                         $what = Restore-CleanMgrValue -Previous $p -Name $name
-                        [pscustomobject]@{ Path = "$($p.Path)\$name"; Result = 'Done'; Reason = "orphaned journal: $what" }
+                        [pscustomobject]@{ Handler = $p.Handler; Expected = ''; Error = ''; Path = "$($p.Path)\$name"; Result = 'Done'; Reason = "orphaned journal: $what" }
                     } catch {
-                        [pscustomobject]@{ Path = "$($p.Path)\$name"; Result = 'Error'; Reason = "orphaned journal: $([string]$_.Exception.Message)" }
+                        $exp = if ($p.Exists) { "$($p.Value) ($($p.Kind)) or absent" } else { 'absent' }
+                        [pscustomobject]@{ Handler = $p.Handler; Expected = $exp; Error = [string]$_.Exception.Message; Path = "$($p.Path)\$name"; Result = 'Error'; Reason = "orphaned journal: $([string]$_.Exception.Message)" }
                     }
                 }
                 foreach ($o in @($outcomes)) {
-                    if ($o.Result -eq 'Error') { $failed += "$($o.Path): $($o.Reason)" }
+                    if ($o.Result -eq 'Error') { $failed += "$($o.Handler): expected $($o.Expected) $([char]0x2014) $($o.Error)" }
                     try { Write-CleanMgrAudit $Audit $Phase $targetId $o.Path 'RegistryRestore' $o.Result $o.Reason } catch { }
                 }
                 if ($failed) {
                     $result.Status = 'Refused'
-                    $result.Detail = "Orphaned journal $JournalPath could not be fully restored; it was kept and nothing was written. $($failed -join '; ')"
+                    $result.Detail = "Orphaned journal $JournalPath could not be fully restored; it was kept and nothing was written. $($failed -join '; '). $recoverHint"
                     return $result
                 }
                 try { Remove-Item -LiteralPath $JournalPath -Force -ErrorAction Stop } catch {
                     $result.Status = 'Refused'
-                    $result.Detail = "Orphaned journal restored but could not be removed ($($_.Exception.Message)); nothing else was written."
+                    $result.Detail = "Orphaned journal restored but could not be removed ($($_.Exception.Message)); nothing else was written. $recoverHint"
                     return $result
                 }
             }

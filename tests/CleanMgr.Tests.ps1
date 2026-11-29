@@ -206,9 +206,40 @@ Describe 'Invoke-CleanMgrRun' {
         $r = Invoke-CleanMgrRun -Handlers @('Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal
         $r.Status | Should -Be 'Refused'
         $r.Detail | Should -Match 'journal'
+        $r.Detail | Should -Match '-RecoverCleanMgr'
         Test-Path -LiteralPath $journal | Should -BeTrue
         Get-Flag 'Fake Handler One' | Should -Be 2
         Get-Flag 'Active Setup Temp Folders' | Should -BeNullOrEmpty
+        Should -Invoke -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess -Times 0 -Exactly
+    }
+    It 'refuses a journal from another slot or with an unknown kind and keeps it byte-identical (<Case>)' -ForEach @(
+        @{ Case = 'other slot'; Text = '{"Slot":"0652","Entries":[{"Handler":"Fake Handler One","Existed":false,"Kind":null,"Data":null}]}'; Match = "journal slot '0652' is not 0651" }
+        @{ Case = 'no slot'; Text = '{"Entries":[{"Handler":"Fake Handler One","Existed":false,"Kind":null,"Data":null}]}'; Match = "journal slot '' is not 0651" }
+        @{ Case = 'bogus kind'; Text = '{"Slot":"0651","Entries":[{"Handler":"Fake Handler One","Existed":true,"Kind":"Bogus","Data":7}]}'; Match = "unknown value kind 'Bogus' for Fake Handler One" }
+    ) {
+        New-ItemProperty -LiteralPath (Join-Path $keyRoot 'Fake Handler One') -Name $flag -Value 2 -PropertyType DWord | Out-Null
+        [IO.File]::WriteAllText($journal, $Text)
+        $before = [IO.File]::ReadAllBytes($journal)
+        $r = Invoke-CleanMgrRun -Handlers @('Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal
+        $r.Status | Should -Be 'Refused'
+        $r.Detail | Should -Match '-RecoverCleanMgr'
+        $r.Detail | Should -Match ([regex]::Escape($Match))
+        (@([IO.File]::ReadAllBytes($journal)) -join ',') | Should -Be ($before -join ',')
+        Get-Flag 'Fake Handler One' | Should -Be 2
+        Get-Flag 'Active Setup Temp Folders' | Should -BeNullOrEmpty
+        Should -Invoke -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess -Times 0 -Exactly
+    }
+    It 'refuses a failed orphan restore with handler, expected value and recovery hint' {
+        New-ItemProperty -LiteralPath (Join-Path $keyRoot 'Active Setup Temp Folders') -Name $flag -Value 2 -PropertyType DWord | Out-Null
+        @{ Slot = '0651'; Entries = @(@{ Handler = 'Active Setup Temp Folders'; Existed = $true; Kind = 'DWord'; Data = 7 }) } |
+            ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $journal -Encoding UTF8
+        Mock -ModuleName DiskCleaner.CleanMgr Restore-CleanMgrValue { throw 'access denied' }
+        $r = Invoke-CleanMgrRun -Handlers @('Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal
+        $r.Status | Should -Be 'Refused'
+        $r.Detail | Should -Match '-RecoverCleanMgr'
+        $r.Detail | Should -Match ([regex]::Escape('Active Setup Temp Folders: expected 7 (DWord) or absent'))
+        $r.Detail | Should -Match 'access denied'
+        Test-Path -LiteralPath $journal | Should -BeTrue
         Should -Invoke -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess -Times 0 -Exactly
     }
     It 'refuses before any registry write when the journal cannot be written' {
