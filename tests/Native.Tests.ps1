@@ -114,4 +114,25 @@ Describe 'Invoke-NativeTool output' {
         } finally { [Console]::OutputEncoding = $saved }
         (@($r.Out)[-1] -replace '/', '\') | Should -Be $p
     }
+
+    It 'returns Out and Err as arrays even for a single line' {
+        $cmd = Join-Path $root 'one-line.cmd'
+        Set-Content -LiteralPath $cmd -Value "@echo C:\one\line`r`n@echo only-warning 1>&2" -Encoding ascii
+        $r = Invoke-NativeTool -Exe $cmd
+        , $r.Out | Should -BeOfType [object[]]
+        , $r.Err | Should -BeOfType [object[]]
+        $r.Out.Count | Should -Be 1
+        $r.Out[-1] | Should -Be 'C:\one\line'
+    }
+
+    It 'lets Resolve-NativeCacheTarget read a single-line path from a real tool process' {
+        $cache = Join-Path $root 'real-one-line-cache'
+        New-TestFile -Path (Join-Path $cache 'blob') -Size 321 | Out-Null
+        $cmd = Join-Path $root 'fake-uv.cmd'
+        Set-Content -LiteralPath $cmd -Value "@echo $cache" -Encoding ascii
+        Mock -ModuleName DiskCleaner.Common Get-NativeToolPath { $cmd }.GetNewClosure()
+        $n = Resolve-NativeCacheTarget -Target ($natives | Where-Object Key -eq 'DEV-UV')
+        $n.Path | Should -Be $cache
+        $n.SizeBytes | Should -Be 321
+    }
 }

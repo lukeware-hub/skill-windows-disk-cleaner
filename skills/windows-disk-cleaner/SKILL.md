@@ -73,6 +73,7 @@ the disk still goes through survey + estimate + confirmation.
 | `detalhar <id>` | Explain the item: path, size, files, risk, note, top sub-folders (read-only). |
 | `pasta <caminho>[, <caminho>]` | Survey only those paths (`-SkipBuiltIn -CustomPath`). |
 | `status` | Progress of a running survey/cleanup, or the latest run folder. |
+| `recuperar cleanmgr`, `recover cleanmgr` | Run `Invoke-DiskCleanup.ps1 -RecoverCleanMgr` (plan only), show the actions as a plain-language table, confirm with `AskUserQuestion` naming each action, then run `-RecoverCleanMgr -Confirmed -ExpectSource <RECOVERY_SOURCE> -ExpectActions <RECOVERY_PLAN>`. See "Recovering a refused cleanmgr run". |
 | `relatório`, `report` | Re-show the latest `report.md` / `result.json` from `%LOCALAPPDATA%\WindowsDiskCleaner\runs`. |
 | anything else | Treat as a natural-language request under this skill. |
 
@@ -95,7 +96,8 @@ Nada é apagado sem: levantamento -> estimativa de ganho -> sua confirmação.
     Levantamento só leitura: discos, temporários do Windows e de todos os usuários
     (com as subpastas que mais ocupam o %TEMP%), Windows Update, relatórios de erro,
     crash dumps, logs antigos, Lixeira, caches de navegadores, apps e ferramentas de dev
-    (uv, npm, Go, pnpm, Playwright, Cypress, Gradle), sobras na raiz do perfil e os logs
+    (uv, npm, Go, pnpm, Playwright, Cypress, Gradle), lixo do Windows (logs antigos,
+    temporários de serviços, cache dos apps da Loja), sobras na raiz do perfil e os logs
     antigos desta skill. Gera relatório com Id, tamanho e risco (Seguro / Atenção /
     Crítico) de cada item, mais uma lista só informativa de pastas grandes que nenhum
     item cobre. Pode levar vários minutos.
@@ -126,11 +128,18 @@ Nada é apagado sem: levantamento -> estimativa de ganho -> sua confirmação.
 /windows-disk-cleaner relatório
     Mostra de novo o último relatório e o resultado da última limpeza.
 
+/windows-disk-cleaner recuperar cleanmgr
+    Mostra o que seria desfeito após uma limpeza do Disk Cleanup interrompida e só
+    desfaz depois do seu "sim".
+
 Também funciona em linguagem natural: "limpar disco", "liberar espaço", "C: cheio",
 "o que posso apagar?", "analisar a pasta D:\builds".
 
-Nunca apagados: C:\Windows (exceto Temp/Update/dumps/logs), Program Files, boot e
-recuperação, registro, pagefile/hiberfil, credenciais, .ssh e dados pessoais sem aprovação.
+Nunca apagados: C:\Windows (exceto Temp/Update/dumps/logs e as pastas de lixo listadas),
+Program Files, boot e recuperação, pagefile/hiberfil, credenciais, .ssh e dados pessoais
+sem aprovação. O registro nunca é editado, exceto o valor StateFlags0651 do Disk Cleanup
+(sempre restaurado; o valor anterior fica num diário, então até uma execução interrompida é
+desfeita na próxima, ou por "recuperar cleanmgr"). Itens novos do Windows nunca apagam nada que afete o Windows ou um app.
 Nunca editados: configurações do Docker Desktop e o .wslconfig.
 Logs de auditoria: %LOCALAPPDATA%\WindowsDiskCleaner\runs\<data>\
 ```
@@ -148,6 +157,7 @@ the symlink/junction guard and the audit log; ad-hoc commands bypass all of that
 | `scripts/DiskCleaner.Common.psm1` | Safety layer: protection lists, per-file gate, safe walker, measurement, deletion work unit, empty-folder removal, git state, native dev-cache tools, audit log. |
 | `scripts/DiskCleaner.Targets.ps1` | Built-in catalog of cleanup targets (edit here to add targets). |
 | `scripts/DiskCleaner.Containers.psm1` | Docker Desktop + WSL: local-context guard, cluster detection, WSL inside cleanup, VHDX compaction. |
+| `scripts/DiskCleaner.CleanMgr.psm1` | Native Disk Cleanup (`CleanMgr` method, run lock, atomic journal, `-RecoverCleanMgr` recovery): the only place that writes the registry (`StateFlags0651`, journaled and restored) and the only place that starts `cleanmgr.exe`. |
 
 Run output lands in `%LOCALAPPDATA%\WindowsDiskCleaner\runs\<timestamp>\` unless `-OutDir` is given.
 
@@ -213,6 +223,95 @@ root (never recursive), matching their patterns, and never a name on the keep-li
 `.git-for-windows-updater`, `skills-lock.json`, `AGENTS.md`, `CLAUDE.md`, `*.md`, `*.patch`, `*.diff`,
 `NTUSER*`, `ntuser*`, `desktop.ini`, nor any Hidden+System file. Never propose other profile-root
 files for deletion on your own.
+
+#### No-impact rule for Windows junk (items `WIN-*` and `CM-*`)
+
+The skill must never delete anything that impacts Windows or any application through the new
+Windows junk items. "Impact" is any change a person or program could notice afterwards: slower boot
+or app start, a sign-in asked again, lost offline data, lost ability to roll back, reset, repair,
+uninstall or diagnose, or a component an app loads. Junk is only what Windows and apps no longer
+read: rotated/old logs, temp files of finished processes, caches that are not used for state. This
+is the admission test for every `WIN-*` / `CM-*` item; an item that cannot pass it is not added (so
+never propose Prefetch, archived event logs, `IconCache.db`, Store app `LocalCache`, or Disk Cleanup
+handlers such as Previous Installations, Device Driver Packages, Update Cleanup, Windows Upgrade Log
+Files). It applies only to
+these new items: existing items (`SYS-*`, `USR-*`, `DEV-*`, ...) keep their own warnings and
+confirmation flow.
+
+#### Built-in items added in 0.4.0 (Windows junk)
+
+Present them to the user grouped as "Lixo do Windows". Without an elevated shell, a System-scope
+item whose folder exists but cannot be read is shown as a report-only row ("Skipped: needs an
+elevated shell."); folders whose existence cannot be checked without admin (for example under
+`ServiceProfiles` or `config\systemprofile`) are not listed at all.
+
+| Key | Method | Risk | What it does |
+|---|---|---|---|
+| `WIN-SVCTEMP` | Files (System) | Safe | Temp folders of Windows services (`LocalService`, `NetworkService`, `config\systemprofile`), files older than 24 h. |
+| `WIN-LOGS` | Files (System) | Safe | `Windows\Logs\<WindowsUpdate, MoSetup, NetSetup, SIH, waasmedic, DPX, WinREAgent, PITR, SetupDiag>`: `*.log *.etl *.txt *.cab` older than 30 days. |
+| `WIN-PANTHER` | Files (System) | Safe | `Windows\Panther` setup logs (`*.log *.etl *.txt`) older than 30 days; `*.xml` unattend files never matched. |
+| `WIN-SETUPAPI` | Files (System) | Safe | Rotated `setupapi.*.log` directly in `Windows\INF`, older than 30 days; the live `setupapi.dev/app/setup/offline.log` are never matched. |
+| `WIN-DEBUG` | Files (System) | Safe | `*.log *.bak` directly in `Windows\Debug`, older than 30 days. |
+| `WIN-RDPCACHE` | Files (each profile) | Safe | Remote Desktop image cache (`Terminal Server Client\Cache`), older than 24 h; locked files of an open session are skipped. |
+| `WIN-ELEVDIAG` | Files (each profile) | Safe | `AppData\Local\ElevatedDiagnostics`: leftovers of finished troubleshooters, older than 24 h. |
+| `WIN-BURN` | Files (each profile) | Safe | `Microsoft\Windows\Burn\Burn`: files staged for a disc burn that never happened, older than 24 h. |
+| `WIN-STORETEMP` | Files (each profile) | Attention | Store apps: only `AC\INetCache`, `AC\Temp` and `TempState` of each package, older than 24 h; never `LocalCache`, `LocalState` or settings. Denylisted system packages are not listed. Close the app for the full effect. |
+| `CM-SETUPTMP` | CleanMgr | Safe | Native Disk Cleanup handler `Active Setup Temp Folders` (shown by Windows as "Temporary Setup Files"): files left in `msdownld.tmp` by setup programs that are no longer running. |
+
+Not offered: the handler `Windows Upgrade Log Files` (it removes the logs Windows uses to troubleshoot
+setup problems, with no age limit; `WIN-LOGS` / `WIN-PANTHER` cover old setup logs after 30 days),
+and the handler key named `Temporary Setup Files` (`setupcln.dll`, Windows upgrade staging).
+
+`CleanMgr` items are offered only when the handler key exists under
+`HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches`, and need an elevated shell.
+Their estimate shows the gain as `unknown (cleanmgr)`: cleanmgr does not report what it would free,
+so the real gain is the system-drive free-space delta measured after the run. The cleanup runs `cleanmgr.exe /sagerun:0651` once for all
+approved `CM-*` items. Tell the user cleanmgr may show its own progress window and can take a while;
+run it with `run_in_background`.
+
+#### Recovering a refused cleanmgr run
+
+A `CleanMgr` run can be refused with a detail that ends in `To recover: run Invoke-DiskCleanup.ps1
+-RecoverCleanMgr to see the plan, then again with -Confirmed.` That happens when an orphaned journal cannot be
+restored or used (unparsable, from another slot, unknown value kind). A `StateFlags0651` left set on a
+non-approved handler also refuses a run (without the recovery hint). Recovery plans the removal of that
+value only with `Source Scan` (no usable journal) and only when it is DWORD 2; with a usable journal
+(`Source Journal`) the plan holds only the journal's own entries, so that value is not in it. After a
+`Source Journal` recovery, run the plan again: it now scans and shows the leftover value. Any value
+that is not DWORD 2 is kept: tell the user which handler holds it and that they must clear it themselves,
+because the run stays refused until then. The analysis also shows a report-only `CM-JOURNAL` row when the journal file exists
+(an earlier cleanmgr run did not finish). Recovery needs an elevated shell.
+
+1. Plan (writes nothing, takes no lock):
+   `pwsh -NoProfile -Command "& '$s\Invoke-DiskCleanup.ps1' -RecoverCleanMgr"`.
+   It prints one line per action (`[Restore]`, `[Remove]` or `[Keep]`), the `Source` and ends with
+   `RECOVERY_SOURCE=<Journal|Scan>` and `RECOVERY_PLAN=<n>` (the number of Restore/Remove actions).
+   Keep both values: the confirmation needs them. `Source Journal` restores the values the
+   journal saved. `Source Scan` (no usable journal) removes only `StateFlags0651` values of kind DWORD
+   with data 2 (what the disk cleaner writes) and keeps every other value (`[Keep]`). When another run
+   holds the lock the plan says so; confirm later.
+   If the plan prints `RECOVERY_RESULT=Refused` (exit 1) instead, nothing was planned or written. Show
+   the detail line in plain language, do not confirm anything, and suggest the fix it names: a journal
+   that exists but cannot be read (another program has it open) means close that program or wait, then
+   run the plan again; a directory at the journal path must be removed by hand; a busy lock or an
+   unreadable handler key means try again after the other run ends.
+2. Show the actions as a plain-language table (handler, what is there now, what will happen).
+3. Ask with `AskUserQuestion`, naming each action ("Restaurar ... para ...", "Remover o valor DWORD 2 de ...").
+   `RECOVERY_PLAN=0` means nothing to do: say so and do not ask.
+4. Only after an explicit "yes", with the two values the approved plan printed:
+   `pwsh -NoProfile -Command "& '$s\Invoke-DiskCleanup.ps1' -RecoverCleanMgr -Confirmed -ExpectSource <RECOVERY_SOURCE> -ExpectActions <RECOVERY_PLAN>"`.
+   `-Confirmed` without both is refused and nothing runs. When the source or the number of changes
+   differs from the plan (the state changed since), it prints `RECOVERY_RESULT=Refused` and writes
+   nothing: run the plan again and ask again. It prints `RECOVERY_RESULT=<Status>` (`Done` on success).
+   A usable journal (and a stale `<journal>.tmp`) is deleted only when every action succeeded (a stale
+   `.tmp` always goes); on any error it is kept, so report it and run the plan again. A journal whose
+   content cannot be used is never deleted: after a confirmed `Source Scan` recovery it is renamed to
+   `<journal>.unusable-<yyyyMMdd-HHmmss>` (the detail names it) and kept as evidence. A journal entry
+   whose handler key no longer exists is done when it had no previous value and an error when it had
+   one; the key is never recreated.
+
+Never combine `-RecoverCleanMgr` with plan parameters (`-PlanPath`, `-Approve`, ...). It audits to a
+`runs\<timestamp>-recover\audit.csv`.
 
 #### Big folders not covered (info only)
 
@@ -293,8 +392,10 @@ Read `report.md` and present it to the user in the session language, as plain-la
 2. Items grouped **Safe / Attention / Critical**, sorted by size, each with its **Id**, path, size, file
    count and the note. Merge tiny items (< 1 MB) into one line per category to keep it readable.
 3. Totals for Safe and Attention, with the warning that real results are lower (files in use are skipped).
-4. Report-only items (Windows.old, pagefile, hiberfil, `DOCKER-DISKCAP`, protected custom paths) with
-   the native way to handle them, if any - never as something the skill will delete.
+4. Report-only items (Windows.old, pagefile, hiberfil, `DOCKER-DISKCAP`, protected custom paths, and
+   `CM-JOURNAL` - an unfinished cleanmgr run: point at `recuperar cleanmgr`, mention the next approved
+   CleanMgr run also restores it) with the native way to handle them, if any - never as something the
+   skill will delete.
 5. Custom items with git: repeat the git summary; items whose note starts with `WORK WILL BE LOST:`
    (plan field `GitRisk = 'Loss'`) go first, in bold, with what would be lost.
 6. `USR-ROOTSCRATCH`: show the per-file list from the report so the user approves knowing each name.
@@ -374,6 +475,17 @@ Give the paths of `audit.csv`, `report.md` and `result.json`.
   any drive root and any **ancestor** of a protected path (e.g. `C:\Users`).
 - **Deletion allowlist under protected roots:** `Windows\Temp`, `SoftwareDistribution\Download`,
   `Minidump`, `LiveKernelReports`, `MEMORY.DMP`, rotated `Logs\CBS` / `Logs\DISM`, WER ReportArchive/Queue/Temp.
+  Plus narrow, pattern-restricted entries for the `WIN-*` folders (service temp folders, the nine
+  `Windows\Logs\*` sub-folders, `Panther`, `INF`, `Debug`) and, inside each profile, only
+  `Packages\*\AC\INetCache`, `AC\Temp` and `TempState`. Each entry carries its own include/exclude
+  patterns, minimum age and no-recurse flag, and the per-file gate enforces them, also for custom
+  paths (a custom path on `C:\Windows\INF` can still delete only rotated `setupapi.*.log` older than
+  30 days). `Packages` stays a critical root: wildcard segments match one path segment, and the
+  denylisted system packages (`Microsoft.AAD.BrokerPlugin_*`, `ShellExperienceHost`,
+  `StartMenuExperienceHost`, `CloudExperienceHost`, `WindowsStore`, `MicrosoftWindows.Client.*`,
+  `Search`, `LockApp`, `SecHealthUI`, ...; full list in `Get-StorePackageDenyList`) stay protected.
+  The `Packages` entries only delete files: their folders (app-created `INetCache` buckets) are never
+  removed, even when empty (`KeepDirs`).
 - **User data** (profile root, Desktop, Documents, Downloads, Pictures, Videos, Music, OneDrive,
   source/repos...) is never Safe; only deleted when the user approved that exact custom item. Narrow
   exceptions: the two `RootFilesOnly` items (loose files in the exact profile root, non-recursive,
@@ -413,6 +525,32 @@ Give the paths of `audit.csv`, `report.md` and `result.json`.
 - The current run folder is never walked by any item (analysis `-OutDir`, cleanup plan folder).
 - Never edited: Docker Desktop `settings-store.json` and `.wslconfig`. The Docker data disk is never
   deleted, recreated or reset.
+- **The registry is never edited, except one value:** an approved `CleanMgr` run (admin only) writes
+  `StateFlags0651` (DWORD 2) under the approved handlers' keys of `VolumeCaches`, runs
+  `cleanmgr.exe /sagerun:0651` once, and in a `finally` block puts back the previous value or removes
+  the one it created, also when cleanmgr fails. Before any write the previous values are saved in a
+  journal (`cleanmgr-stateflags-journal.json` in the skill data folder); if the run is killed before
+  its `finally`, the next run restores them from the journal first (`RegistryRestore`, reason
+  `orphaned journal`) and then removes it. A journal that cannot be written or used refuses the run.
+  The journal is written atomically (`<journal>.tmp`, then moved into place), so a crash never leaves
+  a half-written one; a stale `.tmp` is deleted by the next run. Only one real run at a time: a named
+  mutex (`Global\WindowsDiskCleaner-CleanMgr`) refuses a second run, and nothing is written for it.
+  `-DryRun` and the recovery plan take no lock and write nothing. Only a journal for slot 0651 with
+  known value kinds is ever used for a restore.
+  `-RecoverCleanMgr -Confirmed -ExpectSource <Journal|Scan> -ExpectActions <n>` (admin only) applies
+  only the journal's own restores or, with no usable journal, removes `StateFlags0651` values of kind
+  DWORD 2; any other value is kept. It is refused, with nothing written, when the source or the number
+  of changes differs from the approved plan, when the journal exists but cannot be read (locked), or
+  when the journal path is a directory (never deleted automatically). An unusable journal is renamed
+  to `<journal>.unusable-<yyyyMMdd-HHmmss>`, never deleted. A missing handler key is never recreated.
+  Without `-Confirmed` it changes nothing.
+  Known limitation: the journal lives in the running user's `%LOCALAPPDATA%`, while the lock and the
+  `HKLM` values are machine-wide, so a run from another admin account does not see that journal.
+  It refuses to run when a handler that was not approved already has `StateFlags0651`, or when any
+  handler key under `VolumeCaches` cannot be read for that check. Handler names come from the catalog, never from `plan.json`.
+  Every write/restore is logged in `audit.csv` (`RegistrySet` / `RegistryRestore`). The cleanmgr
+  process is never killed (a 2-hour timeout reports and leaves it). `-DryRun` prints
+  `would run: cleanmgr /sagerun:0651 (handlers: ...)` and writes nothing.
 - Docker: every command uses `--context desktop-linux`, refused unless that context is a local
   `npipe://`; `DOCKER_HOST`/`DOCKER_CONTEXT` are cleared. Remote contexts (ssh/tcp, production)
   are never touched. Running containers, their images, cluster containers and all volumes are
@@ -420,7 +558,8 @@ Give the paths of `audit.csv`, `report.md` and `result.json`.
 - Temp targets only touch files older than 24 h; Windows Update downloads older than 10 days; logs 30 days.
 - Native mechanisms only for Windows components: `Clear-RecycleBin`, `Delete-DeliveryOptimizationCache`,
   `DISM /Online /Cleanup-Image /StartComponentCleanup` (never `/ResetBase`), `Optimize-VHD` /
-  `diskpart compact vdisk` for virtual disks (compacted, never deleted).
+  `diskpart compact vdisk` for virtual disks (compacted, never deleted), and the Disk Cleanup handlers
+  handler `Active Setup Temp Folders` through `cleanmgr.exe /sagerun`.
 - Every analysed item and every file action is written to `audit.csv`
   (`Timestamp,Phase,TargetId,Path,SizeBytes,Risk,Action,Result,Reason`).
 
@@ -448,7 +587,7 @@ belongs to the parent repo, which is kept), remotes, and linked worktrees outsid
   branches live in the parent repo); unpushed branch commits are reported as kept in the parent.
 - A folder inside a repo's working tree (Kind `InsideRepo`): loss when files under it have uncommitted
   changes or ignored files that no remote has; otherwise the note names the repo.
-- Every repo/worktree nested below the path is checked, at any depth (e.g. `workspace\orgepo`, or a
+- Every repo/worktree nested below the path is checked, at any depth (e.g. `workspace\org\repo`, or a
   vendored clone inside a repo): the note says how many it holds and which would lose work
   (`GitRisk = 'Loss'` when any would). No separate items are created.
 Git is only read (`GIT_OPTIONAL_LOCKS=0`; discovery never climbs above the path, except one

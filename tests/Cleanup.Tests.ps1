@@ -188,3 +188,159 @@ Describe 'Remove-EmptyDirectories' {
         Test-Path -LiteralPath (Join-Path $outside 'empty-inside') | Should -BeTrue
     }
 }
+
+Describe 'Allowlist restriction in the per-file gate' {
+    BeforeAll {
+        $root = New-TestRoot
+        New-TestFile -Path (Join-Path $root 'setupapi.dev.log') -AgeHours (24 * 40) | Out-Null
+        New-TestFile -Path (Join-Path $root 'setupapi.dev.20250101_000000.log') -AgeHours (24 * 40) | Out-Null
+        New-TestFile -Path (Join-Path $root 'other.txt') -AgeHours (24 * 40) | Out-Null
+        $ctx = New-Ctx $root
+        $ctx.Include = @('*'); $ctx.RequireInclude = [string[]]@('setupapi.*.log'); $ctx.Exclude = [string[]]@('setupapi.dev.log')
+        $null = Invoke-AllUnits $root $ctx
+    }
+    AfterAll { Remove-TestRoot $root }
+
+    It 'deletes only files that match RequireInclude and no Exclude' {
+        Test-Path -LiteralPath (Join-Path $root 'setupapi.dev.20250101_000000.log') | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $root 'setupapi.dev.log') | Should -BeTrue
+        Test-Path -LiteralPath (Join-Path $root 'other.txt') | Should -BeTrue
+    }
+}
+
+Describe 'Custom item under a restricted allowlist entry (cleanup ctx)' {
+    # Same flow as the cleanup 'Files' branch for a custom path such as C:\Windows\INF: the plan item
+    # asks for everything (Include '*', no age, recursion), the restriction comes from the allowlist.
+    BeforeAll {
+        $root = New-TestRoot
+        foreach ($n in 'setupapi.dev.log', 'setupapi.app.log', 'setupapi.dev.20250101_000000.log',
+                       'setupapi.app.20240101_000000.log', 'driver.inf', 'other.txt') {
+            New-TestFile -Path (Join-Path $root $n) -AgeHours (24 * 40) | Out-Null
+        }
+        New-TestFile -Path (Join-Path $root 'setupapi.dev.20991231_000000.log') -AgeHours 1 | Out-Null
+        New-TestFile -Path (Join-Path $root 'sub\setupapi.dev.20230101_000000.log') -AgeHours (24 * 40) | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $root 'emptydir') | Out-Null
+        $restriction = New-AllowEntry -Path $root -Include @('setupapi.*.log') `
+            -Exclude @('setupapi.dev.log', 'setupapi.app.log', 'setupapi.setup.log', 'setupapi.offline.log') `
+            -MinAgeHours 720 -NoRecurse $true
+        $w = New-FilesWorkCtx -Root $root -Include @('*') -Exclude @() -MinAgeHours 0 -NoRecurse $false `
+            -Restriction $restriction -Phase 'Test' -Id '1' -Risk 'Attention'
+        $results = @(foreach ($u in $w.Units) { Invoke-UnitWork -Unit $u -Ctx $w.Ctx })
+    }
+    AfterAll { Remove-TestRoot $root }
+
+    It 'builds a restricted ctx' {
+        $w.Ctx.RequireInclude | Should -Be @('setupapi.*.log')
+        $w.Ctx.RequireInclude.GetType().Name | Should -Be 'String[]'
+        $w.Ctx.MinAgeHours | Should -Be 720
+        $w.Ctx.RemoveEmpty | Should -BeFalse
+        $w.Units.Count | Should -Be 1
+    }
+    It 'deletes only old rotated setupapi logs at the top level' {
+        Test-Path -LiteralPath (Join-Path $root 'setupapi.dev.20250101_000000.log') | Should -BeFalse
+        Test-Path -LiteralPath (Join-Path $root 'setupapi.app.20240101_000000.log') | Should -BeFalse
+        ($results | Measure-Object Deleted -Sum).Sum | Should -Be 2
+    }
+    It 'keeps <N>' -ForEach @(
+        @{ N = 'setupapi.dev.log' }; @{ N = 'setupapi.app.log' }; @{ N = 'driver.inf' }; @{ N = 'other.txt' }
+        @{ N = 'setupapi.dev.20991231_000000.log' }; @{ N = 'sub\setupapi.dev.20230101_000000.log' }; @{ N = 'emptydir' }
+    ) { Test-Path -LiteralPath (Join-Path $root $N) | Should -BeTrue }
+}
+
+Describe 'New-FilesWorkCtx without a restriction' {
+    BeforeAll { $root = New-TestRoot; New-TestFile -Path (Join-Path $root 'd\a.tmp') | Out-Null }
+    AfterAll { Remove-TestRoot $root }
+    It 'keeps the item values, recursion and empty-folder removal' {
+        $w = New-FilesWorkCtx -Root $root -Include @('*') -Exclude @('x') -MinAgeHours 2 -NoRecurse $false -Restriction $null
+        @($w.Ctx.RequireInclude).Count | Should -Be 0
+        $w.Ctx.MinAgeHours | Should -Be 2
+        $w.Ctx.RemoveEmpty | Should -BeTrue
+        $w.Units.Count | Should -Be 2
+    }
+    It 'never removes empty folders in dry-run' {
+        (New-FilesWorkCtx -Root $root -Include @('*') -Restriction $null -DryRun $true).Ctx.RemoveEmpty | Should -BeFalse
+    }
+}
+
+Describe 'KeepDirs allowlist entries (Store app folders)' {
+    # AC\INetCache buckets and TempState sub-folders are created by the app; only files may go.
+    BeforeAll {
+        $root = New-TestRoot
+        New-TestFile -Path (Join-Path $root 'bucket\old.tmp') -AgeHours 48 | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $root 'emptybucket') | Out-Null
+        $restriction = New-AllowEntry -Path $root -MinAgeHours 24 -KeepDirs $true
+        $w = New-FilesWorkCtx -Root $root -Include @('*') -Restriction $restriction -Phase 'Test' -Id '1' -Risk 'Attention'
+        $results = @(foreach ($u in $w.Units) { Invoke-UnitWork -Unit $u -Ctx $w.Ctx })
+    }
+    AfterAll { Remove-TestRoot $root }
+
+    It 'turns off empty-folder removal' { $w.Ctx.RemoveEmpty | Should -BeFalse }
+    It 'still deletes the old file' {
+        Test-Path -LiteralPath (Join-Path $root 'bucket\old.tmp') | Should -BeFalse
+        ($results | Measure-Object Deleted -Sum).Sum | Should -Be 1
+    }
+    It 'keeps <N>' -ForEach @(@{ N = 'bucket' }, @{ N = 'emptybucket' }) {
+        Test-Path -LiteralPath (Join-Path $root $N) -PathType Container | Should -BeTrue
+    }
+    It 'is set on every Packages allowlist entry and on no other' {
+        $all = @(Get-DeletionAllowlist)
+        $pkg = @($all | Where-Object { $_.Path -match '\\Packages\\' })
+        $pkg.Count | Should -BeGreaterThan 0
+        foreach ($e in $pkg) { $e.KeepDirs | Should -BeTrue }
+        foreach ($e in @($all | Where-Object { $_.Path -notmatch '\\Packages\\' })) { $e.KeepDirs | Should -BeFalse }
+    }
+}
+
+Describe 'Restriction wiring through the analysis and cleanup scripts (custom path)' {
+    # Both scripts run in-process against a fake INF-like folder. Their 'Import-Module -Force' calls are
+    # mocked so they keep using the module already loaded here, whose allowlist is mocked to hold one
+    # INF-like entry for the fake folder. Everything else (Get-PathProtection, the merge, measurement,
+    # the work units) is the real code, so dropping the restriction in either script fails this test.
+    BeforeAll {
+        $base = New-TestRoot
+        $inf = Join-Path $base 'Windows\INF'
+        foreach ($n in 'setupapi.dev.log', 'setupapi.dev.20250101_000000.log', 'driver.inf', 'other.txt') {
+            New-TestFile -Path (Join-Path $inf $n) -Size 100 -AgeHours (24 * 40) | Out-Null
+        }
+        New-TestFile -Path (Join-Path $inf 'setupapi.dev.20991231_000000.log') -Size 100 -AgeHours 1 | Out-Null
+        New-TestFile -Path (Join-Path $inf 'en-US\setupapi.dev.20230101_000000.log') -Size 100 -AgeHours (24 * 40) | Out-Null
+        $run = Join-Path $base 'run'
+        New-Item -ItemType Directory -Path $run | Out-Null
+
+        Import-Module (Join-Path $ScriptsDir 'DiskCleaner.Containers.psm1') -Force
+        Mock -ModuleName DiskCleaner.Common Get-DeletionAllowlist {
+            @(New-AllowEntry -Path $inf -Include @('setupapi.*.log') `
+                -Exclude @('setupapi.dev.log', 'setupapi.app.log', 'setupapi.setup.log', 'setupapi.offline.log') `
+                -MinAgeHours 720 -NoRecurse $true)
+        }.GetNewClosure()
+        Mock Import-Module { }
+        Reset-ProtectionCache
+
+        $null = & (Join-Path $ScriptsDir 'Invoke-DiskAnalysis.ps1') -SkipBuiltIn -CustomPath $inf -OutDir $run *>&1
+        $planPath = Join-Path $run 'plan.json'
+        $item = @((Get-Content -LiteralPath $planPath -Raw | ConvertFrom-Json).Items)[0]
+        $null = & (Join-Path $ScriptsDir 'Invoke-DiskCleanup.ps1') -PlanPath $planPath -Approve $item.Id -Confirmed *>&1
+    }
+    AfterAll {
+        Reset-ProtectionCache
+        Remove-TestRoot $base
+    }
+
+    It 'analysis stores and measures only what the restriction allows' {
+        $item.Method | Should -Be 'Files'
+        @($item.RequireInclude) | Should -Be @('setupapi.*.log')
+        $item.Exclude | Should -Contain 'setupapi.dev.log'
+        $item.MinAgeHours | Should -Be 720
+        $item.NoRecurse | Should -BeTrue
+        $item.Files | Should -Be 1
+        $item.SizeBytes | Should -Be 100
+    }
+    It 'cleanup deletes only the old rotated setupapi log' {
+        Test-Path -LiteralPath (Join-Path $inf 'setupapi.dev.20250101_000000.log') | Should -BeFalse
+    }
+    It 'cleanup keeps <N>' -ForEach @(
+        @{ N = 'setupapi.dev.log' }; @{ N = 'driver.inf' }; @{ N = 'other.txt' }
+        @{ N = 'setupapi.dev.20991231_000000.log' }; @{ N = 'en-US\setupapi.dev.20230101_000000.log' }
+    ) { Test-Path -LiteralPath (Join-Path $inf $N) | Should -BeTrue }
+    It 'cleanup keeps the approved root' { Test-Path -LiteralPath $inf | Should -BeTrue }
+}

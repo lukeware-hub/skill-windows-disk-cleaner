@@ -128,9 +128,54 @@ function Get-CriticalRoots {
     return $roots
 }
 
-function Get-DeletionAllowlist {
-    # The ONLY places under a critical root where file deletion may happen.
+function Get-StorePackageDenyList {
+    # System Store packages whose state is never touched (kept under the critical Packages root).
     return @(
+        'Microsoft.AAD.BrokerPlugin_*', 'Microsoft.Windows.ShellExperienceHost_*',
+        'Microsoft.Windows.StartMenuExperienceHost_*', 'Microsoft.Windows.CloudExperienceHost_*',
+        'Microsoft.WindowsStore_*', 'Microsoft.StorePurchaseApp_*', 'MicrosoftWindows.Client.*',
+        'Microsoft.Windows.Search_*', 'Microsoft.LockApp_*', 'Microsoft.AccountsControl_*',
+        'Microsoft.Windows.ContentDeliveryManager_*', 'windows.immersivecontrolpanel_*',
+        'Microsoft.Windows.SecHealthUI_*', 'Microsoft.SecHealthUI_*', 'Microsoft.Windows.Apprep.ChxApp_*'
+    )
+}
+
+function New-AllowEntry {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [string[]]$Include = @('*'), [string[]]$Exclude = @(), [double]$MinAgeHours = 0,
+        [bool]$NoRecurse = $false, [string[]]$DenySegment = @(),
+        # KeepDirs: only files may go; folders (app-created, such as INetCache buckets) are never removed.
+        [bool]$KeepDirs = $false
+    )
+    return [pscustomobject]@{
+        Path = $Path; Include = @($Include); Exclude = @($Exclude); MinAgeHours = $MinAgeHours
+        NoRecurse = $NoRecurse; DenySegment = @($DenySegment); KeepDirs = $KeepDirs
+    }
+}
+
+function Test-AllowEntryMatch {
+    # True when $Path equals or lives under the entry path. A '*' segment in the entry matches
+    # exactly one path segment (never a prefix) and only when that segment matches no DenySegment.
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)]$Entry)
+    $pathSeg = @((ConvertTo-NormalPath $Path).Split([char]92) | Where-Object { $_ -ne '' })
+    $entrySeg = @((ConvertTo-NormalPath $Entry.Path).Split([char]92) | Where-Object { $_ -ne '' })
+    if ($pathSeg.Count -lt $entrySeg.Count) { return $false }
+    $deny = @($Entry.DenySegment)
+    for ($i = 0; $i -lt $entrySeg.Count; $i++) {
+        if ($entrySeg[$i] -eq '*') {
+            foreach ($d in $deny) { if ($pathSeg[$i] -like $d) { return $false } }
+        } elseif (-not $pathSeg[$i].Equals($entrySeg[$i], [StringComparison]::OrdinalIgnoreCase)) {
+            return $false
+        }
+    }
+    return $true
+}
+
+function Get-DeletionAllowlist {
+    # The ONLY places under a critical root where file deletion may happen, each with the
+    # restriction the per-file gate enforces (Include/Exclude on file name, minimum age, depth).
+    $list = @(
         "$script:Sys\Temp",
         "$script:Sys\SoftwareDistribution\Download",
         "$script:Sys\Minidump",
@@ -141,7 +186,29 @@ function Get-DeletionAllowlist {
         "$script:ProgramData\Microsoft\Windows\WER\ReportArchive",
         "$script:ProgramData\Microsoft\Windows\WER\ReportQueue",
         "$script:ProgramData\Microsoft\Windows\WER\Temp"
-    )
+    ) | ForEach-Object { New-AllowEntry -Path $_ }
+
+    foreach ($t in @("$script:Sys\ServiceProfiles\LocalService\AppData\Local\Temp",
+                     "$script:Sys\ServiceProfiles\NetworkService\AppData\Local\Temp",
+                     "$script:Sys\System32\config\systemprofile\AppData\Local\Temp")) {
+        $list += New-AllowEntry -Path $t -MinAgeHours 24
+    }
+    foreach ($sub in @('WindowsUpdate', 'MoSetup', 'NetSetup', 'SIH', 'waasmedic', 'DPX', 'WinREAgent', 'PITR', 'SetupDiag')) {
+        $list += New-AllowEntry -Path "$script:Sys\Logs\$sub" -Include @('*.log', '*.etl', '*.txt', '*.cab') -MinAgeHours 720
+    }
+    $list += New-AllowEntry -Path "$script:Sys\Panther" -Include @('*.log', '*.etl', '*.txt') -Exclude @('*.xml') -MinAgeHours 720
+    $list += New-AllowEntry -Path "$script:Sys\INF" -Include @('setupapi.*.log') `
+        -Exclude @('setupapi.dev.log', 'setupapi.app.log', 'setupapi.setup.log', 'setupapi.offline.log') `
+        -MinAgeHours 720 -NoRecurse $true
+    $list += New-AllowEntry -Path "$script:Sys\Debug" -Include @('*.log', '*.bak') -MinAgeHours 720 -NoRecurse $true
+
+    foreach ($p in Get-UserProfiles) {
+        foreach ($sub in @('AC\INetCache', 'AC\Temp', 'TempState')) {
+            $list += New-AllowEntry -Path "$($p.FullName)\AppData\Local\Packages\*\$sub" -MinAgeHours 24 `
+                -DenySegment @(Get-StorePackageDenyList) -KeepDirs $true
+        }
+    }
+    return $list
 }
 
 function Get-PersonalRoots {
@@ -161,14 +228,15 @@ function Get-PersonalRoots {
 
 function Get-PathProtection {
     <#
-    Returns @{ Level = 'Critical'|'Personal'|'None'; Reason = '...' } for a path.
+    Returns @{ Level = 'Critical'|'Personal'|'None'; Reason = '...'; Restriction = <entry>|$null } for a path.
+    Restriction is the matched allowlist entry (Include/Exclude/MinAgeHours/NoRecurse) when Level is None.
     Critical: under a critical root (and not in the allowlist), or an ancestor of one.
     Personal: inside a user data folder.
     #>
     param([Parameter(Mandatory)][string]$Path)
     $p = ConvertTo-NormalPath $Path
 
-    if ($p.Length -le 3) { return @{ Level = 'Critical'; Reason = 'Drive root' } }
+    if ($p.Length -le 3) { return @{ Level = 'Critical'; Reason = 'Drive root'; Restriction = $null } }
 
     if (-not $script:Cache) {
         $script:Cache = @{
@@ -179,28 +247,64 @@ function Get-PathProtection {
     }
 
     $allowed = $false
-    foreach ($a in $script:Cache.Allowlist) { if (Test-PathUnder $p $a) { $allowed = $true; break } }
+    $restriction = $null
+    foreach ($a in $script:Cache.Allowlist) { if (Test-AllowEntryMatch -Path $p -Entry $a) { $allowed = $true; $restriction = $a; break } }
+    if ($allowed -and $restriction.NoRecurse) {
+        # A no-recurse entry covers its own folder and the files directly in it, never a sub-folder.
+        $depth = @($p.Split([char]92) | Where-Object { $_ -ne '' }).Count
+        $entryDepth = @((ConvertTo-NormalPath $restriction.Path).Split([char]92) | Where-Object { $_ -ne '' }).Count
+        if ($depth -gt $entryDepth + 1 -or ($depth -eq $entryDepth + 1 -and (Test-Path -LiteralPath $p -PathType Container))) {
+            $allowed = $false; $restriction = $null
+        }
+    }
 
     foreach ($c in $script:Cache.Critical) {
         if (Test-PathUnder $p $c) {
             if ($allowed) { break }
-            return @{ Level = 'Critical'; Reason = "Inside protected location: $c" }
+            return @{ Level = 'Critical'; Reason = "Inside protected location: $c"; Restriction = $null }
         }
         if (Test-PathUnder $c $p) {
-            return @{ Level = 'Critical'; Reason = "Contains protected location: $c" }
+            return @{ Level = 'Critical'; Reason = "Contains protected location: $c"; Restriction = $null }
         }
     }
     foreach ($u in $script:Cache.Personal) {
         if ((Test-PathUnder $u $p) -and -not (ConvertTo-NormalPath $u).Equals($p, [StringComparison]::OrdinalIgnoreCase)) {
-            return @{ Level = 'Critical'; Reason = "Contains user data folder: $u" }
+            return @{ Level = 'Critical'; Reason = "Contains user data folder: $u"; Restriction = $null }
         }
     }
     foreach ($u in $script:Cache.Personal) {
         if ((Test-PathUnder $p $u) -and -not (Test-PathUnder $p "$u\AppData")) {
-            return @{ Level = 'Personal'; Reason = "User data folder: $u" }
+            return @{ Level = 'Personal'; Reason = "User data folder: $u"; Restriction = $null }
         }
     }
-    return @{ Level = 'None'; Reason = '' }
+    return @{ Level = 'None'; Reason = ''; Restriction = $restriction }
+}
+
+function Merge-AllowRestriction {
+    <#
+    Tightens a Files item with the allowlist entry its path matched (Get-PathProtection .Restriction).
+    Returns @{ Include; RequireInclude; Exclude; MinAgeHours; NoRecurse }:
+      Include        unchanged (the item's own patterns).
+      RequireInclude the entry's Include, or @() when it is '*' or there is no restriction. A file
+                     must match Include AND (RequireInclude empty OR any RequireInclude pattern).
+      Exclude        union of both. MinAgeHours: the larger. NoRecurse: either one.
+    #>
+    param(
+        [string[]]$Include = @('*'), [string[]]$Exclude = @(), [double]$MinAgeHours = 0,
+        [bool]$NoRecurse = $false, $Restriction
+    )
+    [string[]]$req = @()
+    [string[]]$ex = @($Exclude | Where-Object { $_ })
+    $age = $MinAgeHours
+    $noRec = $NoRecurse
+    if ($null -ne $Restriction) {
+        $rInc = @($Restriction.Include | Where-Object { $_ })
+        if ($rInc.Count -and -not ($rInc.Count -eq 1 -and $rInc[0] -eq '*')) { $req = [string[]]$rInc }
+        $ex = [string[]]@(@($ex) + @($Restriction.Exclude | Where-Object { $_ }) | Select-Object -Unique)
+        if ([double]$Restriction.MinAgeHours -gt $age) { $age = [double]$Restriction.MinAgeHours }
+        $noRec = $noRec -or [bool]$Restriction.NoRecurse
+    }
+    return @{ Include = [string[]]@($Include); RequireInclude = $req; Exclude = $ex; MinAgeHours = $age; NoRecurse = $noRec }
 }
 
 function Reset-ProtectionCache {
@@ -255,7 +359,8 @@ function Get-SafeFiles {
     <#
     Walks $Root without ever following symlinks/junctions.
     Emits PSCustomObject { Path; Size; LastWrite; Attributes } for files that match
-    $Include (wildcards on file name), match no $Exclude pattern and are older than $MinAgeHours.
+    $Include (wildcards on file name) and, when given, any $RequireInclude pattern (allowlist
+    restriction), match no $Exclude pattern and are older than $MinAgeHours.
     Skipped items are reported through the $Skipped list (path + reason + size).
       -SkipAttributeProtected  skip ReadOnly/System files exactly like the cleanup does, so an
                                estimate never counts what the cleanup will not delete.
@@ -268,6 +373,7 @@ function Get-SafeFiles {
     param(
         [Parameter(Mandatory)][string]$Root,
         [string[]]$Include = @('*'),
+        [string[]]$RequireInclude = @(),
         [string[]]$Exclude = @(),
         [double]$MinAgeHours = 0,
         [switch]$NoRecurse,
@@ -284,6 +390,7 @@ function Get-SafeFiles {
     $roPrefixes = @($ReadOnlyAllowedUnder | Where-Object { $_ } | ForEach-Object { (ConvertTo-NormalPath $_) + '\' })
     $exDirs = @($ExcludeDirs | Where-Object { $_ } | ForEach-Object { ConvertTo-NormalPath $_ })
     $exclude = @($Exclude | Where-Object { $_ })
+    $require = @($RequireInclude | Where-Object { $_ })
     $rootInfo = [System.IO.DirectoryInfo]::new($Root)
     if (-not $rootInfo.Exists) { return }
     if ($rootInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) {
@@ -318,6 +425,11 @@ function Get-SafeFiles {
                 $match = $false
                 foreach ($pat in $Include) { if ($e.Name -like $pat) { $match = $true; break } }
                 if (-not $match) { continue }
+                if ($require.Count) {
+                    $match = $false
+                    foreach ($pat in $require) { if ($e.Name -like $pat) { $match = $true; break } }
+                    if (-not $match) { continue }
+                }
                 $excluded = $false
                 foreach ($pat in $exclude) { if ($e.Name -like $pat) { $excluded = $true; break } }
                 if ($excluded) { continue }
@@ -354,6 +466,7 @@ function Get-TargetFiles {
     param(
         [Parameter(Mandatory)][string]$Path,
         [string[]]$Include = @('*'),
+        [string[]]$RequireInclude = @(),
         [string[]]$Exclude = @(),
         [double]$MinAgeHours = 0,
         [switch]$NoRecurse,
@@ -369,6 +482,9 @@ function Get-TargetFiles {
             if ($null -ne $Skipped) { $Skipped.Add([pscustomobject]@{ Path = $Path; Reason = 'Symlink not followed'; Size = [int64]0 }) }
             return
         }
+        $require = @($RequireInclude | Where-Object { $_ })
+        if ($require.Count -and -not @($require | Where-Object { $f.Name -like $_ }).Count) { return }
+        if (@($Exclude | Where-Object { $_ -and $f.Name -like $_ }).Count) { return }
         if ($f.LastWriteTime -gt (Get-Date).AddHours(-$MinAgeHours)) {
             if ($null -ne $Skipped) { $Skipped.Add([pscustomobject]@{ Path = $Path; Reason = "Newer than $MinAgeHours h"; Size = [int64]$f.Length }) }
             return
@@ -379,7 +495,7 @@ function Get-TargetFiles {
         }
         return [pscustomobject]@{ Path = $f.FullName; Size = [int64]$f.Length; LastWrite = $f.LastWriteTime; Attributes = $f.Attributes }
     }
-    Get-SafeFiles -Root $Path -Include $Include -Exclude $Exclude -MinAgeHours $MinAgeHours -NoRecurse:$NoRecurse `
+    Get-SafeFiles -Root $Path -Include $Include -RequireInclude $RequireInclude -Exclude $Exclude -MinAgeHours $MinAgeHours -NoRecurse:$NoRecurse `
         -SkipAttributeProtected:$SkipAttributeProtected -ReadOnlyAllowedUnder $ReadOnlyAllowedUnder `
         -SkipHiddenSystem:$SkipHiddenSystem -ExcludeDirs $ExcludeDirs -Skipped $Skipped
 }
@@ -420,6 +536,7 @@ function Measure-Target {
     param(
         [Parameter(Mandatory)][string]$Path,
         [string[]]$Include = @('*'),
+        [string[]]$RequireInclude = @(),
         [string[]]$Exclude = @(),
         [double]$MinAgeHours = 0,
         [bool]$NoRecurse,
@@ -435,7 +552,7 @@ function Measure-Target {
     $prefix = (ConvertTo-NormalPath $Path).TrimEnd('\') + '\'
     $ic = [StringComparison]::OrdinalIgnoreCase
     $listed = [System.Collections.Generic.List[object]]::new()
-    $files = Get-TargetFiles -Path $Path -Include $Include -Exclude $Exclude -MinAgeHours $MinAgeHours -NoRecurse:$NoRecurse `
+    $files = Get-TargetFiles -Path $Path -Include $Include -RequireInclude $RequireInclude -Exclude $Exclude -MinAgeHours $MinAgeHours -NoRecurse:$NoRecurse `
         -SkipAttributeProtected -ReadOnlyAllowedUnder $ReadOnlyAllowedUnder -SkipHiddenSystem:$SkipHiddenSystem `
         -ExcludeDirs $ExcludeDirs -Skipped $skipped
     foreach ($f in $files) {
@@ -849,7 +966,7 @@ function Invoke-NativeTool {
     }
     $p.WaitForExit()
     $split = { param($s) @($s -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
-    return [pscustomobject]@{ Code = $p.ExitCode; Out = (& $split $so.Result); Err = (& $split $se.Result); TimedOut = $false }
+    return [pscustomobject]@{ Code = $p.ExitCode; Out = @(& $split $so.Result); Err = @(& $split $se.Result); TimedOut = $false }
 }
 
 function Resolve-NativeCacheTarget {
@@ -918,6 +1035,12 @@ $script:UnitWork = {
         $match = $false
         foreach ($pat in $Ctx.Include) { if ($f.Name -like $pat) { $match = $true; break } }
         if (-not $match) { return }
+        $require = @(@($Ctx['RequireInclude']) | Where-Object { $_ })
+        if ($require.Count) {
+            $match = $false
+            foreach ($pat in $require) { if ($f.Name -like $pat) { $match = $true; break } }
+            if (-not $match) { return }
+        }
         foreach ($pat in @($Ctx['Exclude'])) { if ($pat -and $f.Name -like $pat) { return } }
         if ($Ctx['SkipHiddenSystem'] -and (($f.Attributes -band $hidSys) -eq $hidSys)) { return }
         if ($f.LastWriteTime -gt $Ctx.Cutoff) { & $skip $f.FullName 0 "Newer than $($Ctx.MinAgeHours) h"; return }
@@ -1003,6 +1126,56 @@ $script:UnitWork = {
         }
     }
     return $res
+}
+
+function New-FilesWorkCtx {
+    <#
+    Builds the work-unit context and the unit list for one approved Files item, as the cleanup runs it.
+    $Restriction must come from Get-PathProtection on the approved root (code), never from plan.json:
+    it is merged into the item values (Merge-AllowRestriction), so a custom path under an allowlist
+    entry such as C:\Windows\INF only ever deletes the files that entry allows.
+    Returns @{ Ctx; Units; Recurse }. Folders are only removed when empty if every file name may go
+    (Include '*', no RequireInclude), recursion is on, the target is a folder and it is not a dry run.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Root,
+        [string[]]$Include = @('*'), [string[]]$Exclude = @(), [double]$MinAgeHours = 0, [bool]$NoRecurse = $false,
+        $Restriction,
+        [string[]]$ExcludeDirs = @(), [string[]]$GitDirPrefix = @(),
+        [bool]$DryRun = $false, [bool]$SkipHiddenSystem = $false,
+        [string]$Phase = 'Cleanup', [string]$Id = '', [string]$Risk = ''
+    )
+    $isLeaf = Test-Path -LiteralPath $Root -PathType Leaf
+    $m = Merge-AllowRestriction -Include $Include -Exclude $Exclude -MinAgeHours $MinAgeHours -NoRecurse $NoRecurse -Restriction $Restriction
+    $recurse = -not $m.NoRecurse
+    # An allowlist entry with KeepDirs (Store app folders) never has its folders removed.
+    $keepDirs = $null -ne $Restriction -and $null -ne $Restriction.PSObject.Properties['KeepDirs'] -and [bool]$Restriction.KeepDirs
+    $ctx = @{
+        RootPrefix       = if ($isLeaf) { (Split-Path -Parent $Root) + '\' } else { "$Root\" }
+        Cutoff           = (Get-Date).AddHours(-$m.MinAgeHours)
+        MinAgeHours      = $m.MinAgeHours
+        Include          = [string[]]$m.Include
+        RequireInclude   = [string[]]$m.RequireInclude
+        Exclude          = [string[]]$m.Exclude
+        SkipHiddenSystem = $SkipHiddenSystem
+        ExcludeDirs      = [string[]]@($ExcludeDirs | Where-Object { $_ })
+        GitDirPrefix     = [string[]]@($GitDirPrefix | Where-Object { $_ })
+        DryRun           = $DryRun
+        RemoveEmpty      = -not $DryRun -and -not $isLeaf -and $recurse -and (@($m.Include) -join '') -eq '*' -and
+                           @($m.RequireInclude).Count -eq 0 -and -not $keepDirs
+        Phase            = $Phase; Id = $Id; Risk = $Risk
+        UnsafeName       = Get-UnsafeNamePattern
+    }
+    $units = [System.Collections.Generic.List[object]]::new()
+    if ($isLeaf) {
+        $units.Add(@{ Path = $Root; IsFile = $true })
+    } else {
+        $units.Add(@{ Path = $Root; IsRoot = $true })   # files directly in the root
+        if ($recurse) {
+            foreach ($d in [IO.DirectoryInfo]::new($Root).EnumerateDirectories()) { $units.Add(@{ Path = $d.FullName }) }
+        }
+    }
+    return @{ Ctx = $ctx; Units = $units; Recurse = $recurse }
 }
 
 function Get-UnitWorkText {

@@ -109,3 +109,94 @@ Describe 'Test-UnsafeFileName' {
         Test-UnsafeFileName $N | Should -BeFalse
     }
 }
+
+Describe 'Allowlist restrictions' {
+    It 'allows TempState of a normal package with a restriction' {
+        $r = Get-PathProtection "$env:LOCALAPPDATA\Packages\Contoso.App_abc\TempState"
+        $r.Level | Should -Be 'None'; $r.Restriction | Should -Not -BeNullOrEmpty
+    }
+    It 'keeps <P> critical' -ForEach @(
+        @{ P = "$env:LOCALAPPDATA\Packages\Microsoft.AAD.BrokerPlugin_cw5n1h2txyewy\TempState" }
+        @{ P = "$env:LOCALAPPDATA\Packages\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\AC\INetCache" }
+        @{ P = "$env:LOCALAPPDATA\Packages\Contoso.App_abc\LocalCache" }
+        @{ P = "$env:LOCALAPPDATA\Packages\Contoso.App_abc" }
+        @{ P = "$env:LOCALAPPDATA\Packages\TempState" }
+        @{ P = "$env:LOCALAPPDATA\Packages\a\b\TempState" }
+        @{ P = "$env:SystemRoot\Logs\CBS2" }
+        @{ P = "$env:SystemRoot\Prefetch" }
+        @{ P = "$env:SystemRoot\System32\winevt\Logs" }
+    ) { (Get-PathProtection $P).Level | Should -Be 'Critical' }
+    It 'restricts INF to rotated setupapi logs' {
+        $x = (Get-PathProtection "$env:SystemRoot\INF").Restriction
+        $x.Include | Should -Be @('setupapi.*.log')
+        $x.Exclude | Should -Contain 'setupapi.dev.log'
+        $x.MinAgeHours | Should -Be 720; $x.NoRecurse | Should -BeTrue
+    }
+    It 'keeps the old entries unrestricted' { (Get-PathProtection "$env:SystemRoot\Temp\x").Restriction.Include | Should -Be @('*') }
+    It 'returns 15 package denylist wildcards' { @(Get-StorePackageDenyList).Count | Should -Be 15 }
+    It 'always returns a Restriction key (<P>)' -ForEach @(
+        @{ P = "$env:SystemDrive\" }
+        @{ P = "$env:SystemRoot\System32" }
+        @{ P = "$env:USERPROFILE\Documents\x" }
+        @{ P = "$env:SystemDrive\wdc-not-protected\x" }
+    ) { (Get-PathProtection $P).ContainsKey('Restriction') | Should -BeTrue }
+    It 'leaves Restriction null outside the allowlist' {
+        (Get-PathProtection "$env:SystemRoot\System32").Restriction | Should -BeNullOrEmpty
+        (Get-PathProtection "$env:SystemDrive\wdc-not-protected\x").Restriction | Should -BeNullOrEmpty
+    }
+    It 'allows a file directly inside a no-recurse entry' {
+        (Get-PathProtection "$env:SystemRoot\INF\setupapi.dev.20250101_000000.log").Level | Should -Be 'None'
+    }
+    It 'keeps paths below a no-recurse entry critical (<P>)' -ForEach @(
+        @{ P = "$env:SystemRoot\INF\a\setupapi.dev.20250101_000000.log" }
+        @{ P = "$env:SystemRoot\INF\en-US" }
+    ) { (Get-PathProtection $P).Level | Should -Be 'Critical' }
+}
+
+Describe 'Merge-AllowRestriction' {
+    It 'tightens an item with the matched allowlist entry' {
+        $r = New-AllowEntry -Path 'C:\x' -Include @('setupapi.*.log') -Exclude @('setupapi.dev.log') -MinAgeHours 720 -NoRecurse $true
+        $m = Merge-AllowRestriction -Include @('*') -Exclude @() -MinAgeHours 0 -NoRecurse $false -Restriction $r
+        $m.Include | Should -Be @('*')
+        $m.RequireInclude | Should -Be @('setupapi.*.log')
+        $m.Exclude | Should -Contain 'setupapi.dev.log'
+        $m.MinAgeHours | Should -Be 720
+        $m.NoRecurse | Should -BeTrue
+    }
+    It 'keeps the stricter item values and unions excludes' {
+        $r = New-AllowEntry -Path 'C:\x' -Exclude @('a.log') -MinAgeHours 24
+        $m = Merge-AllowRestriction -Include @('*.tmp') -Exclude @('b.log') -MinAgeHours 48 -NoRecurse $true -Restriction $r
+        $m.Include | Should -Be @('*.tmp')
+        @($m.RequireInclude).Count | Should -Be 0
+        $m.Exclude | Should -Contain 'a.log'; $m.Exclude | Should -Contain 'b.log'
+        $m.MinAgeHours | Should -Be 48; $m.NoRecurse | Should -BeTrue
+    }
+    It 'returns the item values without a restriction' {
+        $m = Merge-AllowRestriction -Include @('*') -Exclude @('k') -MinAgeHours 5 -NoRecurse $false -Restriction $null
+        @($m.RequireInclude).Count | Should -Be 0
+        $m.RequireInclude.GetType().Name | Should -Be 'String[]'
+        $m.Exclude | Should -Be @('k'); $m.MinAgeHours | Should -Be 5; $m.NoRecurse | Should -BeFalse
+    }
+}
+
+Describe 'Get-SafeFiles -RequireInclude' {
+    BeforeAll {
+        $root = New-TestRoot
+        New-TestFile -Path (Join-Path $root 'Archive-Application-1.evtx') | Out-Null
+        New-TestFile -Path (Join-Path $root 'Application.evtx') | Out-Null
+        New-TestFile -Path (Join-Path $root 'notes.txt') | Out-Null
+    }
+    AfterAll { Remove-TestRoot $root }
+    It 'lists only files that also match RequireInclude' {
+        $names = @(Get-SafeFiles -Root $root -RequireInclude 'Archive-*.evtx' | ForEach-Object { Split-Path -Leaf $_.Path })
+        $names | Should -Be @('Archive-Application-1.evtx')
+    }
+    It 'applies RequireInclude and Exclude to a single-file target' {
+        @(Get-TargetFiles -Path (Join-Path $root 'notes.txt') -RequireInclude 'Archive-*.evtx').Count | Should -Be 0
+        @(Get-TargetFiles -Path (Join-Path $root 'notes.txt') -Exclude 'notes.*').Count | Should -Be 0
+        @(Get-TargetFiles -Path (Join-Path $root 'Archive-Application-1.evtx') -RequireInclude 'Archive-*.evtx').Count | Should -Be 1
+    }
+    It 'measures only RequireInclude matches' {
+        (Measure-Target -Path $root -RequireInclude @('Archive-*.evtx')).Files | Should -Be 1
+    }
+}

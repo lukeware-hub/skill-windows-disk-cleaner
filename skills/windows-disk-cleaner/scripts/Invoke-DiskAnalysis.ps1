@@ -52,6 +52,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'DiskCleaner.Common.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'DiskCleaner.Containers.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'DiskCleaner.CleanMgr.psm1') -Force
 . (Join-Path $PSScriptRoot 'DiskCleaner.Targets.ps1')
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
@@ -69,7 +70,7 @@ function Add-PlanItem {
     param([hashtable]$Data)
     # Fields every item carries (cleanup and report rely on them).
     $defaults = @{ GitRisk = 'None'; GitKind = ''; GitParent = ''; GitState = ''; IndividualApproval = $false; RootFilesOnly = $false
-                   Exclude = @(); ExcludeDirs = @(); FileList = @() }
+                   Exclude = @(); RequireInclude = @(); ExcludeDirs = @(); FileList = @() }
     foreach ($k in $defaults.Keys) { if (-not $Data.ContainsKey($k)) { $Data[$k] = $defaults[$k] } }
     $Data.Id = $script:nextId
     $script:nextId++
@@ -120,9 +121,21 @@ if (-not $SkipBuiltIn) {
             foreach ($p in $profiles) {
                 $raw = $t.Path.Replace('{U}', $p.FullName)
                 if ($raw.Contains('*')) {
-                    $paths += @(Resolve-Path -Path $raw -ErrorAction SilentlyContinue | ForEach-Object ProviderPath)
+                    $found = @(Resolve-Path -Path $raw -ErrorAction SilentlyContinue | ForEach-Object ProviderPath)
+                    if ($raw -like '*\AppData\Local\Packages\*') {
+                        # System Store packages are never offered (the per-file gate refuses them as well).
+                        $deny = @(Get-StorePackageDenyList)
+                        $found = @($found | Where-Object {
+                            $pkg = $_.Substring($p.FullName.Length).TrimStart('\').Split('\')[3]
+                            -not @($deny | Where-Object { $pkg -like $_ })
+                        })
+                    }
+                    $paths += $found
                 } elseif (Test-Path -LiteralPath $raw) { $paths += $raw }
             }
+        } elseif ($method -eq 'CleanMgr') {
+            # Offered only when the Disk Cleanup handler key exists (read-only check).
+            if (Test-CleanMgrHandler -Handler $t.Handler) { $paths += "cleanmgr:$($t.Handler)" }
         } elseif ($method -eq 'DeliveryOptimization') {
             $paths += 'DeliveryOptimization'
         } elseif ($method -eq 'RecycleBin') {
@@ -175,12 +188,29 @@ if (-not $SkipBuiltIn) {
                             -Action 'Classify' -Result 'Superseded' -Reason "Covered by the native clean command item for $($cov[0])"
                         $skipItem = $true; break
                     }
+                    # Allowlist restriction (e.g. C:\Windows\INF: rotated setupapi logs only) tightens the item.
+                    $require = @()
+                    if (-not $rootOnly -and $prot.Restriction) {
+                        $mr = Merge-AllowRestriction -Include $include -Exclude $exclude -MinAgeHours $minAge -NoRecurse $noRec -Restriction $prot.Restriction
+                        $include = $mr.Include; $require = $mr.RequireInclude; $exclude = $mr.Exclude
+                        $minAge = $mr.MinAgeHours; $noRec = $mr.NoRecurse
+                        $base.Include = $include; $base.MinAgeHours = $minAge; $base.NoRecurse = $noRec
+                    }
                     $insight = [bool]($t.ContainsKey('Insight') -and $t.Insight)
-                    $m = Measure-Target -Path $path -Include $include -Exclude $exclude -MinAgeHours $minAge -NoRecurse $noRec `
+                    $m = Measure-Target -Path $path -Include $include -RequireInclude $require -Exclude $exclude -MinAgeHours $minAge -NoRecurse $noRec `
                         -ExcludeDirs @($OutDir) -SkipHiddenSystem:$rootOnly -Insight:$insight -ListFiles $(if ($rootOnly) { 30 } else { 0 })
                     $base.SizeBytes = $m.Bytes; $base.Files = $m.Files; $base.Skipped = $m.Skipped; $base.SkipSummary = $m.SkipSummary
-                    if ($m.Files -eq 0) { $skipItem = $true; break }
+                    if ($m.Files -eq 0) {
+                        if (-not $isAdmin -and $t.Scope -eq 'System' -and $t.Key -like 'WIN-*' -and $m.SkipSummary -match 'Not readable') {
+                            # Unreadable without elevation: report it instead of dropping it silently.
+                            $base.Method = 'ReportOnly'; $base.Risk = 'Attention'
+                            $base.Note = "$($t.Note) Skipped: needs an elevated shell."
+                            break
+                        }
+                        $skipItem = $true; break
+                    }
                     $base.AllowPersonal = $allowPers; $base.RootFilesOnly = $rootOnly; $base.Exclude = $exclude
+                    $base.RequireInclude = [string[]]@($require)
                     $base.ExcludeDirs = @($OutDir)
                     $base.IndividualApproval = [bool]($t.ContainsKey('IndividualApproval') -and $t.IndividualApproval)
                     if ($insight) {
@@ -237,6 +267,16 @@ if (-not $SkipBuiltIn) {
                         $base.Note = "$($t.Note) Size not measured (run with -AnalyzeComponentStore)."
                     }
                 }
+                'CleanMgr' {
+                    # cleanmgr does not report what it would free; the cleanup measures the free-space delta.
+                    $base.SizeBytes = [int64]0
+                    $base.Handler = $t.Handler
+                    $base.Note = "$($t.Note) Runs cleanmgr /sagerun:$(Get-CleanMgrSlot); gain unknown, measured by the free-space delta."
+                    if (-not $isAdmin) {
+                        $base.Method = 'ReportOnly'; $base.Risk = 'Attention'
+                        $base.Note = "$($t.Note) Skipped: needs an elevated shell."
+                    }
+                }
                 'ReportOnly' {
                     if (Test-Path -LiteralPath $path -PathType Leaf) {
                         try { $base.SizeBytes = (Get-Item -LiteralPath $path -Force).Length } catch { }
@@ -248,6 +288,17 @@ if (-not $SkipBuiltIn) {
             if ($skipItem) { continue }
             Add-PlanItem $base
         }
+    }
+}
+
+# A leftover CleanMgr journal means a run did not finish and StateFlags0651 values may still be set.
+$cmJournal = Get-CleanMgrJournalPath
+if (Test-Path -LiteralPath $cmJournal -PathType Leaf) {
+    Add-PlanItem @{
+        Key = 'CM-JOURNAL'; Category = 'Windows Update'; Path = $cmJournal; Include = @('*')
+        MinAgeHours = 0; NoRecurse = $false; Risk = 'Attention'; Method = 'ReportOnly'
+        Note = 'A cleanmgr run did not finish: StateFlags0651 values may still be set. The next approved CleanMgr run restores them, or run Invoke-DiskCleanup.ps1 -RecoverCleanMgr (plan first, then -Confirmed).'
+        AllowPersonal = $false; SizeBytes = [int64]0; Files = 0; Skipped = 0; SkipSummary = ''; Source = 'BuiltIn'
     }
 }
 
@@ -447,7 +498,20 @@ foreach ($raw in $CustomPath) {
     $roAllowed = @(Get-GitDirPrefixes -Root $full -Summary $git | ForEach-Object { $_.TrimEnd('\') })
     if ($git -and $git.Note) { $notes.Add($git.Note) }
 
-    $m = Measure-Target -Path $full -Include @('*') -MinAgeHours 0 -NoRecurse $false -ReadOnlyAllowedUnder $roAllowed -ExcludeDirs @($OutDir)
+    # Allowlist restriction (e.g. C:\Windows\INF): measure and approve only what the cleanup may delete there.
+    $mr = Merge-AllowRestriction -Include @('*') -Exclude @() -MinAgeHours 0 -NoRecurse $false -Restriction $prot.Restriction
+    $base.Include = $mr.Include; $base.RequireInclude = $mr.RequireInclude; $base.Exclude = $mr.Exclude
+    $base.MinAgeHours = $mr.MinAgeHours; $base.NoRecurse = $mr.NoRecurse
+    if ($prot.Restriction) {
+        $rule = "Allowlisted system location: only files matching $(@($prot.Restriction.Include) -join ', ')"
+        if ($mr.Exclude.Count) { $rule += " except $($mr.Exclude -join ', ')" }
+        if ($mr.MinAgeHours -gt 0) { $rule += ", older than $($mr.MinAgeHours) h" }
+        if ($mr.NoRecurse) { $rule += ', top level only' }
+        $notes.Add("$rule.")
+    }
+
+    $m = Measure-Target -Path $full -Include $mr.Include -RequireInclude $mr.RequireInclude -Exclude $mr.Exclude -MinAgeHours $mr.MinAgeHours `
+        -NoRecurse $mr.NoRecurse -ReadOnlyAllowedUnder $roAllowed -ExcludeDirs @($OutDir)
     $base.SizeBytes = $m.Bytes; $base.Files = $m.Files; $base.Skipped = $m.Skipped; $base.SkipSummary = $m.SkipSummary
     $base.ExcludeDirs = @($OutDir)
     $base.IndividualApproval = $true
@@ -458,7 +522,7 @@ foreach ($raw in $CustomPath) {
         $base.GitState = $git.State
     }
 
-    $files = @(Get-TargetFiles -Path $full)
+    $files = @(Get-TargetFiles -Path $full -Include $mr.Include -RequireInclude $mr.RequireInclude -Exclude $mr.Exclude -MinAgeHours $mr.MinAgeHours -NoRecurse:$mr.NoRecurse)
     $byExt = $files | Group-Object { [IO.Path]::GetExtension($_.Path).ToLowerInvariant() } |
         Sort-Object { ($_.Group | Measure-Object Size -Sum).Sum } -Descending
     $top = $byExt | Select-Object -First 6 | ForEach-Object {

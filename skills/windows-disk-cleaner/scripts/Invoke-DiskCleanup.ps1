@@ -26,7 +26,8 @@
       * Aborts the whole run on unexpected behaviour (a path escaping its root, or
         more than -MaxUnexpectedErrors unknown errors).
       * Windows components only through native tools (Clear-RecycleBin,
-        Delete-DeliveryOptimizationCache, DISM /StartComponentCleanup).
+        Delete-DeliveryOptimizationCache, DISM /StartComponentCleanup, cleanmgr /sagerun with the
+        Disk Cleanup handlers from the catalog; its StateFlags values are restored afterwards).
 
     Without -Confirmed (and without -DryRun) it only prints the pre-execution
     estimate (items + expected gain) and exits without changing anything.
@@ -34,36 +35,89 @@
 .EXAMPLE
     & .\Invoke-DiskCleanup.ps1 -PlanPath <plan.json> -Approve 1,2,5              # estimate only
     & .\Invoke-DiskCleanup.ps1 -PlanPath <plan.json> -Approve 1,2,5 -Confirmed   # after user confirms
+
+.EXAMPLE
+    & .\Invoke-DiskCleanup.ps1 -RecoverCleanMgr              # plan the recovery of StateFlags values (writes nothing)
+    & .\Invoke-DiskCleanup.ps1 -RecoverCleanMgr -Confirmed -ExpectSource Journal -ExpectActions 2
+    # apply it, after the user confirmed the printed plan; -ExpectSource / -ExpectActions repeat its
+    # RECOVERY_SOURCE and RECOVERY_PLAN lines, and a state that no longer matches them is refused
 #>
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Plan')]
 param(
-    [Parameter(Mandatory)][string]$PlanPath,
-    [int[]]$Approve = @(),
-    [switch]$ApproveAllSafe,
-    [switch]$DryRun,
-    [switch]$Confirmed,   # required to delete; set only after the user confirmed the printed estimate
-    [int]$MaxUnexpectedErrors = 20,
-    [int]$ThrottleLimit = [Environment]::ProcessorCount,  # parallel workers for file targets (PowerShell 7+)
-    [switch]$AllowShutdown   # VhdCompact may stop running containers / WSL distros (ask the user first)
+    [Parameter(Mandatory, ParameterSetName = 'Plan')][string]$PlanPath,
+    [Parameter(ParameterSetName = 'Plan')][int[]]$Approve = @(),
+    [Parameter(ParameterSetName = 'Plan')][switch]$ApproveAllSafe,
+    [Parameter(ParameterSetName = 'Plan')][switch]$DryRun,
+    # Required to delete (or, with -RecoverCleanMgr, to write); set only after the user confirmed the printed estimate or plan.
+    [Parameter(ParameterSetName = 'Plan')][Parameter(ParameterSetName = 'Recover')][switch]$Confirmed,
+    [Parameter(ParameterSetName = 'Plan')][int]$MaxUnexpectedErrors = 20,
+    [Parameter(ParameterSetName = 'Plan')][int]$ThrottleLimit = [Environment]::ProcessorCount,  # parallel workers for file targets (PowerShell 7+)
+    [Parameter(ParameterSetName = 'Plan')][switch]$AllowShutdown,   # VhdCompact may stop running containers / WSL distros (ask the user first)
+    # Recovery of StateFlags values left by a Disk Cleanup run that died (see Invoke-CleanMgrRecovery).
+    [Parameter(Mandatory, ParameterSetName = 'Recover')][switch]$RecoverCleanMgr,
+    # Required with -RecoverCleanMgr -Confirmed: the RECOVERY_SOURCE and RECOVERY_PLAN values of the plan the user approved.
+    [Parameter(ParameterSetName = 'Recover')][ValidateSet('Journal', 'Scan', IgnoreCase = $false)][string]$ExpectSource,
+    [Parameter(ParameterSetName = 'Recover')][ValidateRange(0, [int]::MaxValue)][int]$ExpectActions
 )
 
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'DiskCleaner.Common.psm1') -Force
 Import-Module (Join-Path $PSScriptRoot 'DiskCleaner.Containers.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'DiskCleaner.CleanMgr.psm1') -Force
 . (Join-Path $PSScriptRoot 'DiskCleaner.Targets.ps1')   # catalog: native commands and root-file patterns come from here
 $script:UnsafeNamePattern = Get-UnsafeNamePattern
 # The deletion work unit lives in DiskCleaner.Common.psm1 (Invoke-UnitWork / Get-UnitWorkText) so it
 # can be unit-tested; it stays self-contained so it can run in a parallel runspace.
 $script:UnitWorkText = Get-UnitWorkText
+
+if ($PSCmdlet.ParameterSetName -eq 'Recover') {
+    # Plans (no -Confirmed: writes nothing to the registry or the journal) or applies the recovery,
+    # prints one line per action, then RECOVERY_SOURCE=<Journal|Scan> and RECOVERY_PLAN=<n>, or
+    # RECOVERY_RESULT=<Status>.
+    if ($Confirmed -and -not ($PSBoundParameters.ContainsKey('ExpectSource') -and $PSBoundParameters.ContainsKey('ExpectActions'))) {
+        Write-Host 'Refused: -RecoverCleanMgr -Confirmed needs -ExpectSource and -ExpectActions with the RECOVERY_SOURCE and RECOVERY_PLAN values of the plan the user approved. Nothing was written; run the plan first (-RecoverCleanMgr without -Confirmed).'
+        Write-Host 'RECOVERY_RESULT=Refused'
+        exit 1
+    }
+    if (-not (Test-IsAdmin)) {
+        Write-Host 'Requires elevation: run -RecoverCleanMgr from an elevated PowerShell.'
+        exit 1
+    }
+    $runDir = Join-Path (Get-DataRoot) ("runs\{0}-recover" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    New-Item -ItemType Directory -Path $runDir -Force | Out-Null
+    $audit = New-AuditLog -Path (Join-Path $runDir 'audit.csv')
+    try {
+        $expect = @{}
+        if ($Confirmed) { $expect = @{ ExpectSource = $ExpectSource; ExpectActions = $ExpectActions } }
+        $rec = Invoke-CleanMgrRecovery -Confirmed:$Confirmed -Audit $audit -Phase 'Recover' @expect
+    } finally { $audit.Dispose() }
+    foreach ($a in @($rec.Actions)) {
+        $line = "  [$($a.Action)] $($a.Path) ($($a.From))"
+        if ($a.Action -eq 'Restore') { $line += " -> $($a.To)" }
+        if ($a.Action -eq 'Keep') { $line += ": $($a.Reason)" }
+        Write-Host $line
+    }
+    if ($rec.Source) { Write-Host "  Source: $($rec.Source)" }
+    if ($rec.Detail) { Write-Host "  $($rec.Detail)" }
+    Write-Host "AUDIT=$(Join-Path $runDir 'audit.csv')"
+    if (-not $Confirmed -and $rec.Status -eq 'Plan') {
+        Write-Host "RECOVERY_SOURCE=$($rec.Source)"
+        Write-Host "RECOVERY_PLAN=$(@($rec.Actions | Where-Object { $_.Action -ne 'Keep' }).Count)"
+        exit 0
+    }
+    Write-Host "RECOVERY_RESULT=$($rec.Status)"
+    exit $(if ($rec.Status -eq 'Done') { 0 } else { 1 })
+}
+
 $plan = Get-Content -LiteralPath $PlanPath -Raw | ConvertFrom-Json
 $runDir = Split-Path -Parent (Resolve-Path -LiteralPath $PlanPath).ProviderPath
 $audit = New-AuditLog -Path (Join-Path $runDir 'audit.csv')
 $mode = if ($DryRun) { 'DryRun' } else { 'Execute' }
 $isAdmin = Test-IsAdmin
 
-# Run order: plain Windows items first, then cluster deletion, containers, images, build cache,
-# inside-WSL cleanup, and virtual disk compaction last (it needs everything else finished).
-$order = @{ ClusterDelete = 10; StoppedContainers = 20; UnusedImages = 30; BuildCache = 40; WslClean = 50; VhdCompact = 90 }
+# Run order: plain Windows items first, then the native Disk Cleanup run (CleanMgr), then cluster
+# deletion, containers, images, build cache, inside-WSL cleanup, and virtual disk compaction last (it needs everything else finished).
+$order = @{ CleanMgr = 5; ClusterDelete = 10; StoppedContainers = 20; UnusedImages = 30; BuildCache = 40; WslClean = 50; VhdCompact = 90 }
 function Get-RunOrder($i) {
     if ($i.Method -eq 'DockerPrune') { return $order[[string]$i.Action] }
     if ($i.Method -eq 'VhdCompact' -and $i.Distro -eq 'docker-desktop') { return 89 }   # Docker trims need the engine up
@@ -84,9 +138,14 @@ $refused = @($selected | Where-Object { $_.Risk -eq 'Critical' -or $_.Method -eq
 $expected = ($runnable | Measure-Object SizeBytes -Sum).Sum
 Write-Host '=== Pre-execution estimate ===' -ForegroundColor Yellow
 foreach ($i in $runnable) {
-    $size = if ($i.Method -eq 'ComponentStore') { 'unknown (DISM)' } else { Format-Bytes $i.SizeBytes }
+    $size = if ($i.Method -eq 'ComponentStore') { 'unknown (DISM)' } elseif ($i.Method -eq 'CleanMgr') { 'unknown (cleanmgr)' } else { Format-Bytes $i.SizeBytes }
     Write-Host ("  [{0}] {1,-9} {2,14}  {3} - {4}" -f $i.Id, $i.Risk, $size, $i.Category, $i.Path)
     if ($i.Method -eq 'NativeCommand') { Write-Host "        would run: $($i.Command)" }
+    if ($i.Method -eq 'CleanMgr') {
+        $h = @($DiskCleanerTargets | Where-Object { $_.Key -eq $i.Key -and $_.Method -eq 'CleanMgr' }) | Select-Object -First 1
+        $hName = if ($h) { $h.Handler } else { 'unknown item, will be refused' }
+        Write-Host "        Disk Cleanup handler '$hName' (one cleanmgr /sagerun:$(Get-CleanMgrSlot) run for all CM items; StateFlags written, then restored)"
+    }
     if ($i.GitRisk -eq 'Loss') {
         Write-Host "        WARNING: git work will be lost here. Approve this Id on its own, naming the folder and the loss." -ForegroundColor Red
         Write-Host "        $(($i.Note -split '(?<=\.) ')[0])" -ForegroundColor Red
@@ -126,6 +185,7 @@ if (-not $Confirmed -and -not $DryRun) {
 
 $diskBefore = @{}; Get-FixedDisks | ForEach-Object { $diskBefore[$_.Drive] = $_.FreeBytes }
 $script:unexpected = 0
+$script:cleanMgrRun = $null   # all approved CleanMgr items share one cleanmgr run
 $results = [System.Collections.Generic.List[object]]::new()
 
 # Docker / WSL state before anything runs, so "in use" means in use by the user, not by us.
@@ -248,33 +308,20 @@ foreach ($item in $selected) {
             # The root passed the protection check above, which also refuses any root that contains a
             # protected or personal folder, so everything below it shares that verdict. Each top-level
             # entry becomes one work unit and units run in parallel.
-            $recurse = if ($rootOnly) { $false } else { -not $item.NoRecurse }
+            # An allowlist restriction (e.g. C:\Windows\INF: rotated setupapi logs only) is recomputed here
+            # from the approved root, never read from plan.json, and tightens the item values.
+            $noRec = if ($rootOnly) { $true } else { [bool]$item.NoRecurse }
             $include = if ($catalog) { [string[]]$catalog.Include } else { [string[]]$item.Include }
             $minAge = if ($catalog) { [double]$catalog.MinAgeHours } else { [double]$item.MinAgeHours }
             $exclude = if ($catalog) { @(@($catalog.Exclude) + @(Get-ProfileRootKeepList) | Where-Object { $_ }) } else { @($item.Exclude | Where-Object { $_ }) }
-            $ctx = @{
-                RootPrefix       = if ($isLeaf) { (Split-Path -Parent $root) + '\' } else { "$root\" }
-                Cutoff           = (Get-Date).AddHours(-$minAge)
-                MinAgeHours      = $minAge
-                Include          = $include
-                Exclude          = [string[]]$exclude
-                SkipHiddenSystem = $rootOnly
-                ExcludeDirs      = [string[]]@(@($item.ExcludeDirs) + $runDir | Where-Object { $_ } | ForEach-Object { ConvertTo-NormalPath $_ })
-                GitDirPrefix     = $gitPrefix
-                DryRun           = [bool]$DryRun
-                RemoveEmpty      = -not $DryRun -and -not $isLeaf -and $recurse -and (@($include) -join '') -eq '*'
-                Phase            = $mode; Id = [string]$item.Id; Risk = $item.Risk
-                UnsafeName       = $script:UnsafeNamePattern
-            }
-            $units = [System.Collections.Generic.List[object]]::new()
-            if ($isLeaf) {
-                $units.Add(@{ Path = $root; IsFile = $true })
-            } else {
-                $units.Add(@{ Path = $root; IsRoot = $true })   # files directly in the root
-                if ($recurse) {
-                    foreach ($d in [IO.DirectoryInfo]::new($root).EnumerateDirectories()) { $units.Add(@{ Path = $d.FullName }) }
-                }
-            }
+            $restriction = if ($rootOnly) { $null } else { $prot.Restriction }
+            $work = New-FilesWorkCtx -Root $root -Include $include -Exclude ([string[]]$exclude) -MinAgeHours $minAge -NoRecurse $noRec `
+                -Restriction $restriction `
+                -ExcludeDirs ([string[]]@(@($item.ExcludeDirs) + $runDir | Where-Object { $_ } | ForEach-Object { ConvertTo-NormalPath $_ })) `
+                -GitDirPrefix ([string[]]$gitPrefix) -DryRun ([bool]$DryRun) -SkipHiddenSystem $rootOnly `
+                -Phase $mode -Id ([string]$item.Id) -Risk ([string]$item.Risk)
+            $ctx = $work.Ctx
+            $units = $work.Units
             Write-Host ("  {0} work units, {1} parallel workers" -f $units.Count, $ThrottleLimit)
 
             $handle = {
@@ -301,8 +348,10 @@ foreach ($item in $selected) {
 
             # Custom items: folders left empty inside the approved root go too (the root itself as well,
             # unless it is a user data root such as Downloads). Never through symlinks/junctions.
-            if ($isCustom -and -not $isLeaf -and -not $DryRun) {
-                $canRoot = -not (Test-IsPersonalRoot $root) -and (Get-PathProtection $root).Level -ne 'Critical'
+            # Not when only some file names may go (allowlist restriction) or recursion is off, and the
+            # root of an allowlisted system location (e.g. C:\Windows\Temp, an app TempState) always stays.
+            if ($isCustom -and $ctx.RemoveEmpty) {
+                $canRoot = -not $restriction -and -not (Test-IsPersonalRoot $root) -and (Get-PathProtection $root).Level -ne 'Critical'
                 foreach ($e in Remove-EmptyDirectories -Root $root -IncludeRoot:$canRoot) {
                     Write-AuditLog -Writer $audit -Phase $mode -TargetId $item.Id -Path $e.Path -SizeBytes 0 -Risk $item.Risk `
                         -Action 'RemoveEmptyDir' -Result $e.Result -Reason $e.Reason
@@ -349,6 +398,28 @@ foreach ($item in $selected) {
                 $r.Detail = "$($n.Command): exit $($o.Code). $tail Size $(Format-Bytes $n.SizeBytes) -> $(Format-Bytes $after)."
             }
             Write-ItemAudit $item $r "NativeCommand: $(if ($n) { $n.Command } else { $item.Command })"
+        }
+        'CleanMgr' {
+            # Handler names come from the catalog by Key, never from plan.json.
+            $t = @($DiskCleanerTargets | Where-Object { $_.Key -eq $item.Key -and $_.Method -eq 'CleanMgr' }) | Select-Object -First 1
+            if (-not $t) {
+                $r.Status = 'Refused'; $r.Detail = "Unknown Disk Cleanup item $($item.Key)"
+            } elseif ($script:cleanMgrRun) {
+                # Already ran together with the first CleanMgr item; the gain is counted there.
+                $r.Status = $script:cleanMgrRun.Result.Status
+                $r.Detail = "ran together with item $($script:cleanMgrRun.FirstId): $($script:cleanMgrRun.Result.Detail)"
+            } else {
+                $cm = @($selected | Where-Object { $_.Method -eq 'CleanMgr' -and $_.Risk -ne 'Critical' } | ForEach-Object {
+                        $ci = $_
+                        $ct = @($DiskCleanerTargets | Where-Object { $_.Key -eq $ci.Key -and $_.Method -eq 'CleanMgr' }) | Select-Object -First 1
+                        if ($ct) { [pscustomobject]@{ Id = [string]$ci.Id; Handler = [string]$ct.Handler } }
+                    })
+                $o = Invoke-CleanMgrRun -Handlers ([string[]]@($cm | ForEach-Object Handler)) -DryRun:$DryRun -Audit $audit -Phase $mode `
+                    -Ids ([string[]]@($cm | ForEach-Object Id))
+                $script:cleanMgrRun = [pscustomobject]@{ FirstId = $item.Id; Result = $o }
+                $r.Status = $o.Status; $r.Detail = $o.Detail; $r.FreedBytes = [int64]$o.FreedBytes
+            }
+            Write-ItemAudit $item $r 'CleanMgr'
         }
         'RecycleBin' {
             $letter = $item.Path.Substring(0, 1)

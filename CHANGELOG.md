@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.4.0
+
+Windows junk cleanup under a no-impact rule.
+
+- Fix: native tool output (`Invoke-NativeTool`) is always an array, so a single-line result (for example one cache path) is no longer treated as a string and split into characters.
+- No-impact rule for the new Windows items (`WIN-*`, `CM-*`): the skill never deletes anything that impacts Windows or an application (slower boot, lost sign-in or offline data, lost rollback/repair/diagnosis). Existing items keep their own warnings and confirmation flow.
+- New `Files` items: `WIN-SVCTEMP`, `WIN-LOGS`, `WIN-PANTHER`, `WIN-SETUPAPI`, `WIN-DEBUG`, `WIN-RDPCACHE`, `WIN-ELEVDIAG`, `WIN-BURN`, `WIN-STORETEMP` (Store app `AC\INetCache`, `AC\Temp`, `TempState`; system packages denylisted).
+- Pattern-restricted deletion allowlist: entries carry include/exclude patterns, minimum age and no-recurse, enforced by the per-file gate (also for custom paths). `Packages` stays a critical root.
+- New `CleanMgr` method: `CM-SETUPTMP` (Disk Cleanup handler `Active Setup Temp Folders`, shown as "Temporary Setup Files": files left in `msdownld.tmp` by setup programs that are no longer running) through `cleanmgr.exe /sagerun:0651`, one run for all approved items. The registry is written only at `StateFlags0651` under the approved handlers, always restored, refused when a foreign handler already has that flag or when any handler key cannot be read for that check; every change goes to `audit.csv` (`RegistrySet` / `RegistryRestore`). The previous values are journaled (`cleanmgr-stateflags-journal.json` in the data folder) before any write, so a run killed before its restore is undone by the next run. The gain is shown as `unknown (cleanmgr)` and measured by the free-space delta.
+- CleanMgr hardening: the registry journal is written atomically (`<journal>.tmp`, then moved; a stale `.tmp` is removed by the next run), only one real run at a time (named mutex `Global\WindowsDiskCleaner-CleanMgr`, `-DryRun` takes no lock), and a journal is used only for slot 0651 with known value kinds. Refusals about an orphaned journal end with the recovery command.
+- New `Invoke-DiskCleanup.ps1 -RecoverCleanMgr [-Confirmed]` (admin): plans, then applies, the recovery of an unfinished run. It restores the journal's values or, with no usable journal, removes only `StateFlags0651` values of kind DWORD 2 and keeps any other. Without `-Confirmed` nothing is changed.
+- The analysis shows a report-only `CM-JOURNAL` row (Windows Update, Attention) when a cleanmgr journal is left over.
+- Recovery confirms only the approved plan: the plan prints `RECOVERY_SOURCE=<Journal|Scan>` and `RECOVERY_PLAN=<n>`, and `-RecoverCleanMgr -Confirmed` needs `-ExpectSource` and `-ExpectActions` with those values; a state that changed since the plan is refused with nothing written.
+- A journal that exists but cannot be read (locked, access denied) refuses the recovery plan and confirmation instead of falling back to a scan; only bad content leads to a scan, and a confirmed scan renames that journal to `<journal>.unusable-<yyyyMMdd-HHmmss>` instead of deleting it.
+- A journal entry whose handler key no longer exists is done when it had no previous value and an error when it had one; keys are never recreated. A directory at the journal path refuses runs and recovery and is never deleted automatically.
+- Known limitation: the journal lives in the running user's `%LOCALAPPDATA%`, while the lock and the `HKLM` values are machine-wide, so a run from another admin account does not see it.
+- Not offered under the no-impact rule: the Disk Cleanup handler `Windows Upgrade Log Files` (loses setup troubleshooting logs, no age limit; `WIN-LOGS` / `WIN-PANTHER` cover old setup logs after 30 days).
+- Store app allowlist entries (`Packages\*\AC\INetCache`, `AC\Temp`, `TempState`) delete files only; their folders are never removed (`KeepDirs`).
+- Without an elevated shell, a System-scope Windows junk item whose folder exists but cannot be read shows as a report-only row ("Skipped: needs an elevated shell."); folders whose existence cannot be checked without admin are not listed.
+
 ## 0.3.0
 
 Learnings from a real cleanup session on Windows 11.
