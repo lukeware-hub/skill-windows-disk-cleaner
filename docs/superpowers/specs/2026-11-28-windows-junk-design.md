@@ -115,6 +115,22 @@ package stays under the critical `Packages` root):
   `orphaned journal`) and removes it before anything else; a journal it cannot use refuses the run and
   is kept. `-DryRun` only reports an orphaned journal. Every registry write/restore is logged in `audit.csv`
   (`RegistrySet` / `RegistryRestore`). `FreedBytes` = system-drive free-space delta.
+- Atomic journal: written to `<journal>.tmp` and moved into place (Windows PowerShell 5.1-safe
+  fallback), so a crash leaves either no journal or a whole one; a stale `.tmp` is deleted by the next
+  run. Reading is strict: slot `0651` and a Kind from a fixed whitelist, otherwise the journal is
+  unusable, never used and never deleted automatically.
+- Run lock: named mutex `Global\WindowsDiskCleaner-CleanMgr`, taken with `WaitOne(0)` (an abandoned
+  mutex counts as acquired) and released in an outer `finally`. A second real run is `Refused` with
+  nothing written. `-DryRun` and the recovery plan take no lock.
+- Refusals about the journal end with `To recover: run Invoke-DiskCleanup.ps1 -RecoverCleanMgr to see
+  the plan, then again with -Confirmed.`
+- Recovery: `Invoke-DiskCleanup.ps1 -RecoverCleanMgr [-Confirmed]` (admin only). `Source Journal`
+  restores the journal's values; `Source Scan` (no usable journal) removes only `StateFlags<NNNN>`
+  values of kind DWord with data 2 and keeps anything else. It prints one line per action, then
+  `RECOVERY_PLAN=<n>` or `RECOVERY_RESULT=<Status>`. Without `-Confirmed` nothing is written. The
+  journal is deleted only when every action succeeded.
+- Analysis: a leftover journal adds the report-only row `CM-JOURNAL` (Windows Update, Attention) with
+  the journal path and the recovery hint.
 - `-DryRun` prints `would run: cleanmgr /sagerun:<NNNN> (handlers: ...)` and writes nothing.
 - Handler names come from the catalog at cleanup time, never from `plan.json`.
 

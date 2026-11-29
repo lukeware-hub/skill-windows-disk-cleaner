@@ -73,6 +73,7 @@ the disk still goes through survey + estimate + confirmation.
 | `detalhar <id>` | Explain the item: path, size, files, risk, note, top sub-folders (read-only). |
 | `pasta <caminho>[, <caminho>]` | Survey only those paths (`-SkipBuiltIn -CustomPath`). |
 | `status` | Progress of a running survey/cleanup, or the latest run folder. |
+| `recuperar cleanmgr`, `recover cleanmgr` | Run `Invoke-DiskCleanup.ps1 -RecoverCleanMgr` (plan only), show the actions as a plain-language table, confirm with `AskUserQuestion` naming each action, then run `-RecoverCleanMgr -Confirmed`. See "Recovering a refused cleanmgr run". |
 | `relatório`, `report` | Re-show the latest `report.md` / `result.json` from `%LOCALAPPDATA%\WindowsDiskCleaner\runs`. |
 | anything else | Treat as a natural-language request under this skill. |
 
@@ -127,6 +128,10 @@ Nada é apagado sem: levantamento -> estimativa de ganho -> sua confirmação.
 /windows-disk-cleaner relatório
     Mostra de novo o último relatório e o resultado da última limpeza.
 
+/windows-disk-cleaner recuperar cleanmgr
+    Mostra o que seria desfeito após uma limpeza do Disk Cleanup interrompida e só
+    desfaz depois do seu "sim".
+
 Também funciona em linguagem natural: "limpar disco", "liberar espaço", "C: cheio",
 "o que posso apagar?", "analisar a pasta D:\builds".
 
@@ -134,7 +139,7 @@ Nunca apagados: C:\Windows (exceto Temp/Update/dumps/logs e as pastas de lixo li
 Program Files, boot e recuperação, pagefile/hiberfil, credenciais, .ssh e dados pessoais
 sem aprovação. O registro nunca é editado, exceto o valor StateFlags0651 do Disk Cleanup
 (sempre restaurado; o valor anterior fica num diário, então até uma execução interrompida é
-desfeita na próxima). Itens novos do Windows nunca apagam nada que afete o Windows ou um app.
+desfeita na próxima, ou por "recuperar cleanmgr"). Itens novos do Windows nunca apagam nada que afete o Windows ou um app.
 Nunca editados: configurações do Docker Desktop e o .wslconfig.
 Logs de auditoria: %LOCALAPPDATA%\WindowsDiskCleaner\runs\<data>\
 ```
@@ -152,7 +157,7 @@ the symlink/junction guard and the audit log; ad-hoc commands bypass all of that
 | `scripts/DiskCleaner.Common.psm1` | Safety layer: protection lists, per-file gate, safe walker, measurement, deletion work unit, empty-folder removal, git state, native dev-cache tools, audit log. |
 | `scripts/DiskCleaner.Targets.ps1` | Built-in catalog of cleanup targets (edit here to add targets). |
 | `scripts/DiskCleaner.Containers.psm1` | Docker Desktop + WSL: local-context guard, cluster detection, WSL inside cleanup, VHDX compaction. |
-| `scripts/DiskCleaner.CleanMgr.psm1` | Native Disk Cleanup (`CleanMgr` method): the only place that writes the registry (`StateFlags0651`, journaled and restored) and the only place that starts `cleanmgr.exe`. |
+| `scripts/DiskCleaner.CleanMgr.psm1` | Native Disk Cleanup (`CleanMgr` method, run lock, atomic journal, `-RecoverCleanMgr` recovery): the only place that writes the registry (`StateFlags0651`, journaled and restored) and the only place that starts `cleanmgr.exe`. |
 
 Run output lands in `%LOCALAPPDATA%\WindowsDiskCleaner\runs\<timestamp>\` unless `-OutDir` is given.
 
@@ -264,6 +269,31 @@ so the real gain is the system-drive free-space delta measured after the run. Th
 approved `CM-*` items. Tell the user cleanmgr may show its own progress window and can take a while;
 run it with `run_in_background`.
 
+#### Recovering a refused cleanmgr run
+
+A `CleanMgr` run can be refused with a detail that ends in `To recover: run Invoke-DiskCleanup.ps1
+-RecoverCleanMgr to see the plan, then again with -Confirmed.` That happens when an orphaned journal cannot be
+restored or used (unparsable, from another slot, unknown value kind). A `StateFlags0651` left set on a
+non-approved handler also refuses a run; recovery plans its removal. The analysis also shows a report-only `CM-JOURNAL` row when the journal file exists
+(an earlier cleanmgr run did not finish). Recovery needs an elevated shell.
+
+1. Plan (writes nothing, takes no lock):
+   `pwsh -NoProfile -Command "& '$s\Invoke-DiskCleanup.ps1' -RecoverCleanMgr"`.
+   It prints one line per action (`[Restore]`, `[Remove]` or `[Keep]`), the `Source` and ends with
+   `RECOVERY_PLAN=<n>` (the number of Restore/Remove actions). `Source Journal` restores the values the
+   journal saved. `Source Scan` (no usable journal) removes only `StateFlags0651` values of kind DWORD
+   with data 2 (what the disk cleaner writes) and keeps every other value (`[Keep]`). When another run
+   holds the lock the plan says so; confirm later.
+2. Show the actions as a plain-language table (handler, what is there now, what will happen).
+3. Ask with `AskUserQuestion`, naming each action ("Restaurar ... para ...", "Remover o valor DWORD 2 de ...").
+   `RECOVERY_PLAN=0` means nothing to do: say so and do not ask.
+4. Only after an explicit "yes": `pwsh -NoProfile -Command "& '$s\Invoke-DiskCleanup.ps1' -RecoverCleanMgr -Confirmed"`.
+   It prints `RECOVERY_RESULT=<Status>` (`Done` on success). The journal (and a stale `<journal>.tmp`)
+   is deleted only when every action succeeded (a stale `.tmp` always goes); on any error it is kept, so report it and run the plan again.
+
+Never combine `-RecoverCleanMgr` with plan parameters (`-PlanPath`, `-Approve`, ...). It audits to a
+`runs\<timestamp>-recover\audit.csv`.
+
 #### Big folders not covered (info only)
 
 After the built-in items the analysis lists immediate sub-folders of every profile, `AppData\Local`
@@ -343,8 +373,10 @@ Read `report.md` and present it to the user in the session language, as plain-la
 2. Items grouped **Safe / Attention / Critical**, sorted by size, each with its **Id**, path, size, file
    count and the note. Merge tiny items (< 1 MB) into one line per category to keep it readable.
 3. Totals for Safe and Attention, with the warning that real results are lower (files in use are skipped).
-4. Report-only items (Windows.old, pagefile, hiberfil, `DOCKER-DISKCAP`, protected custom paths) with
-   the native way to handle them, if any - never as something the skill will delete.
+4. Report-only items (Windows.old, pagefile, hiberfil, `DOCKER-DISKCAP`, protected custom paths, and
+   `CM-JOURNAL` - an unfinished cleanmgr run: point at `recuperar cleanmgr`, mention the next approved
+   CleanMgr run also restores it) with the native way to handle them, if any - never as something the
+   skill will delete.
 5. Custom items with git: repeat the git summary; items whose note starts with `WORK WILL BE LOST:`
    (plan field `GitRisk = 'Loss'`) go first, in bold, with what would be lost.
 6. `USR-ROOTSCRATCH`: show the per-file list from the report so the user approves knowing each name.
@@ -481,6 +513,14 @@ Give the paths of `audit.csv`, `report.md` and `result.json`.
   journal (`cleanmgr-stateflags-journal.json` in the skill data folder); if the run is killed before
   its `finally`, the next run restores them from the journal first (`RegistryRestore`, reason
   `orphaned journal`) and then removes it. A journal that cannot be written or used refuses the run.
+  The journal is written atomically (`<journal>.tmp`, then moved into place), so a crash never leaves
+  a half-written one; a stale `.tmp` is deleted by the next run. Only one real run at a time: a named
+  mutex (`Global\WindowsDiskCleaner-CleanMgr`) refuses a second run, and nothing is written for it.
+  `-DryRun` and the recovery plan take no lock and write nothing. Only a journal for slot 0651 with
+  known value kinds is ever used for a restore.
+  `-RecoverCleanMgr -Confirmed` (admin only) removes only the journal's own restores or, with no usable
+  journal, `StateFlags0651` values of kind DWORD 2; any other value is kept. Without `-Confirmed` it
+  changes nothing.
   It refuses to run when a handler that was not approved already has `StateFlags0651`, or when any
   handler key under `VolumeCaches` cannot be read for that check. Handler names come from the catalog, never from `plan.json`.
   Every write/restore is logged in `audit.csv` (`RegistrySet` / `RegistryRestore`). The cleanmgr
@@ -522,7 +562,8 @@ belongs to the parent repo, which is kept), remotes, and linked worktrees outsid
   branches live in the parent repo); unpushed branch commits are reported as kept in the parent.
 - A folder inside a repo's working tree (Kind `InsideRepo`): loss when files under it have uncommitted
   changes or ignored files that no remote has; otherwise the note names the repo.
-- Every repo/worktree nested below the path is checked, at any depth (e.g. `workspace\orgepo`, or a
+- Every repo/worktree nested below the path is checked, at any depth (e.g. `workspace\org
+epo`, or a
   vendored clone inside a repo): the note says how many it holds and which would lose work
   (`GitRisk = 'Loss'` when any would). No separate items are created.
 Git is only read (`GIT_OPTIONAL_LOCKS=0`; discovery never climbs above the path, except one
