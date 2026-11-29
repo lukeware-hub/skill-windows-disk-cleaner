@@ -233,6 +233,30 @@ Describe 'Invoke-CleanMgrRun' {
         Get-Flag 'Active Setup Temp Folders' | Should -BeNullOrEmpty
         Should -Invoke -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess -Times 0 -Exactly
     }
+    It 'treats an orphan entry with no previous value whose handler key is gone as done, then runs' {
+        New-ItemProperty -LiteralPath (Join-Path $keyRoot 'Active Setup Temp Folders') -Name $flag -Value 2 -PropertyType DWord | Out-Null
+        @{ Slot = '0651'; Entries = @(
+                @{ Handler = 'Active Setup Temp Folders'; Existed = $true; Kind = 'DWord'; Data = 7 }
+                @{ Handler = 'Gone Handler'; Existed = $false; Kind = $null; Data = $null }
+            ) } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $journal -Encoding UTF8
+        $r = Invoke-CleanMgrRun -Handlers @('Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal
+        $r.Status | Should -Be 'Done'
+        $seen.Setup | Should -Be 2
+        Get-Flag 'Active Setup Temp Folders' | Should -Be 7
+        Test-Path -LiteralPath (Join-Path $keyRoot 'Gone Handler') | Should -BeFalse
+        Test-Path -LiteralPath $journal | Should -BeFalse
+        $seen.Calls | Should -Be 1
+    }
+    It 'refuses an orphan entry with a previous value whose handler key is gone and never recreates the key' {
+        @{ Slot = '0651'; Entries = @(@{ Handler = 'Gone Handler'; Existed = $true; Kind = 'DWord'; Data = 7 }) } |
+            ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $journal -Encoding UTF8
+        $r = Invoke-CleanMgrRun -Handlers @('DownloadsFolder') -KeyRoot $keyRoot -JournalPath $journal
+        $r.Status | Should -Be 'Refused'
+        $r.Detail | Should -Match 'handler key no longer exists'
+        Test-Path -LiteralPath (Join-Path $keyRoot 'Gone Handler') | Should -BeFalse
+        Test-Path -LiteralPath $journal | Should -BeTrue
+        Should -Invoke -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess -Times 0 -Exactly
+    }
     It 'refuses a failed orphan restore with handler, expected value and recovery hint' {
         New-ItemProperty -LiteralPath (Join-Path $keyRoot 'Active Setup Temp Folders') -Name $flag -Value 2 -PropertyType DWord | Out-Null
         @{ Slot = '0651'; Entries = @(@{ Handler = 'Active Setup Temp Folders'; Existed = $true; Kind = 'DWord'; Data = 7 }) } |
@@ -717,6 +741,27 @@ Describe 'CleanMgr journal and lock' {
             Get-Flag 'Active Setup Temp Folders' | Should -Be 2
             Get-Flag 'Fake Handler One' | Should -Be 2
             Get-Bytes $journal | Should -Be $before
+        }
+        It 'recovers a journal entry with no previous value whose handler key is gone as done' {
+            Set-Flag 'Active Setup Temp Folders' 2
+            @{ Slot = '0651'; Entries = @(
+                    @{ Handler = 'Active Setup Temp Folders'; Existed = $true; Kind = 'DWord'; Data = 7 }
+                    @{ Handler = 'Gone Handler'; Existed = $false; Kind = $null; Data = $null }
+                ) } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $journal -Encoding UTF8
+            $r = Invoke-CleanMgrRecovery -KeyRoot $keyRoot -JournalPath $journal -LockName $lock -Confirmed -ExpectSource Journal -ExpectActions 2
+            $r.Status | Should -Be 'Done'
+            Get-Flag 'Active Setup Temp Folders' | Should -Be 7
+            Test-Path -LiteralPath (Join-Path $keyRoot 'Gone Handler') | Should -BeFalse
+            Test-Path -LiteralPath $journal | Should -BeFalse
+        }
+        It 'reports Error and keeps the journal for an entry with a previous value whose handler key is gone' {
+            @{ Slot = '0651'; Entries = @(@{ Handler = 'Gone Handler'; Existed = $true; Kind = 'DWord'; Data = 7 }) } |
+                ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $journal -Encoding UTF8
+            $r = Invoke-CleanMgrRecovery -KeyRoot $keyRoot -JournalPath $journal -LockName $lock -Confirmed -ExpectSource Journal -ExpectActions 1
+            $r.Status | Should -Be 'Error'
+            $r.Detail | Should -Match 'handler key no longer exists'
+            Test-Path -LiteralPath (Join-Path $keyRoot 'Gone Handler') | Should -BeFalse
+            Test-Path -LiteralPath $journal | Should -BeTrue
         }
         It 'keeps the journal and reports Error when a journal restore fails' {
             Write-KilledRunState

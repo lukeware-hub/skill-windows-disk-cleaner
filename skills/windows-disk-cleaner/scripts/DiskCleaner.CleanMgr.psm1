@@ -227,12 +227,23 @@ function Write-CleanMgrAudit {
 function Restore-CleanMgrValue {
     # Puts back the value recorded before the run (same data and kind), or removes the value the run
     # created. Returns a short description; throws on failure.
+    # A handler key that no longer exists is never recreated: with no previous value there is nothing to
+    # remove (done); with a previous value it cannot be put back (throws).
     param([Parameter(Mandatory)]$Previous, [Parameter(Mandatory)][string]$Name)
+    try {
+        $key = Get-Item -LiteralPath $Previous.Path -ErrorAction Stop
+    } catch [System.Management.Automation.ItemNotFoundException] {
+        # Only "not found" counts as gone; any other failure (access denied) still throws.
+        $key = $null
+    }
+    if ($null -eq $key) {
+        if ($Previous.Exists) { throw 'handler key no longer exists; the previous value cannot be put back' }
+        return 'handler key no longer exists; nothing to remove'
+    }
     if ($Previous.Exists) {
         New-ItemProperty -LiteralPath $Previous.Path -Name $Name -Value $Previous.Value -PropertyType $Previous.Kind -Force -ErrorAction Stop | Out-Null
         return "restored previous value $($Previous.Value) ($($Previous.Kind))"
     }
-    $key = Get-Item -LiteralPath $Previous.Path -ErrorAction Stop
     if (@($key.GetValueNames()) -contains $Name) {
         Remove-ItemProperty -LiteralPath $Previous.Path -Name $Name -Force -ErrorAction Stop
     }
