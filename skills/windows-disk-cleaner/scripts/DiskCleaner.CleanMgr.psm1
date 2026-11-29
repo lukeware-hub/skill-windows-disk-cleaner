@@ -93,7 +93,21 @@ function Write-CleanMgrJournal {
 function Move-CleanMgrJournalFile {
     # Replaces the journal with the finished temp file in one step (private; mocked by tests).
     param([Parameter(Mandatory)][string]$Source, [Parameter(Mandatory)][string]$Destination)
-    [IO.File]::Move($Source, $Destination, $true)
+    if (Test-CleanMgrMoveOverwrite) {
+        [IO.File]::Move($Source, $Destination, $true)
+    } elseif ([IO.File]::Exists($Destination)) {
+        # Windows PowerShell 5.1 (.NET Framework) has no overwriting Move; Replace swaps in one step.
+        # [NullString]::Value: a plain $null reaches .NET as '' and Replace rejects an empty backup path.
+        [IO.File]::Replace($Source, $Destination, [NullString]::Value)
+    } else {
+        [IO.File]::Move($Source, $Destination)
+    }
+}
+
+function Test-CleanMgrMoveOverwrite {
+    # True when [IO.File]::Move has the (string, string, bool) overwrite overload (.NET Core 3.0+, i.e.
+    # PowerShell 7). Private; mocked by tests to cover the Windows PowerShell 5.1 path.
+    return [bool]([IO.File].GetMethod('Move', [type[]]@([string], [string], [bool])))
 }
 
 function Enter-CleanMgrLock {
@@ -380,7 +394,9 @@ function Invoke-CleanMgrRun {
         if ($null -eq $before) {
             $result.Detail = "$($result.Detail) (free space could not be measured)".Trim()
         } elseif ($ran) {
-            try { $result.FreedBytes = [math]::Max([int64]0, (Get-SystemDriveFreeBytes) - $before) } catch { }
+            try { $result.FreedBytes = [math]::Max([int64]0, (Get-SystemDriveFreeBytes) - $before) } catch {
+                $result.Detail = "$($result.Detail) (free space could not be measured)".Trim()
+            }
         }
         return $result
     } finally {

@@ -385,6 +385,12 @@ Describe 'CleanMgr journal and lock' {
         # re-entrant on the owning thread, so the test thread cannot stand in for another run).
         # Returns a holder; Stop-MutexHolder releases it (or, with -Abandon, its thread ends without
         # releasing) and cleans up the runspace and handles.
+        if (-not ('WdcTest.Native' -as [type])) {
+            Add-Type -Namespace WdcTest -Name Native -MemberDefinition @'
+[DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenThread(int access, bool inherit, int id);
+[DllImport("kernel32.dll")] public static extern int GetCurrentThreadId();
+'@
+        }
         function Start-MutexHolder {
             param([string]$Name, [switch]$Abandon)
             $h = @{
@@ -401,9 +407,12 @@ Describe 'CleanMgr journal and lock' {
             $null = $h.Ps.AddScript({
                     param($n, $ready, $release, $box, $abandon)
                     $m = [System.Threading.Mutex]::new($false, $n)
-                    $null = $m.WaitOne()
+                    if (-not $m.WaitOne(10000)) { $m.Dispose(); return }   # never ready: the caller throws
                     # The handle is kept in $box, so the mutex object outlives this thread when abandoned.
                     $box.Mutex = $m
+                    # Native handle to this OS thread (SYNCHRONIZE), signalled only once the thread has
+                    # really exited, which is when Windows marks the mutex abandoned.
+                    $box.ThreadHandle = [WdcTest.Native]::OpenThread(0x00100000, $false, [WdcTest.Native]::GetCurrentThreadId())
                     $null = $ready.Set()
                     if (-not $abandon) {
                         $null = $release.WaitOne(30000)
@@ -413,8 +422,18 @@ Describe 'CleanMgr journal and lock' {
             $h.Async = $h.Ps.BeginInvoke()
             if (-not $h.Ready.WaitOne(10000)) { Stop-MutexHolder $h; throw 'mutex holder did not start' }
             if ($Abandon) {
-                # The pipeline thread ends while it still owns the mutex: the mutex is now abandoned.
-                $null = $h.Async.AsyncWaitHandle.WaitOne(10000)
+                # The mutex is abandoned only once the owning OS thread has exited. The async handle and
+                # Thread.Join are both signalled earlier, so wait on the native thread handle itself.
+                $exited = $false
+                if ($h.Box.ThreadHandle -and $h.Box.ThreadHandle -ne [IntPtr]::Zero) {
+                    $w = [System.Threading.ManualResetEvent]::new($false)
+                    try {
+                        $w.SafeWaitHandle = [Microsoft.Win32.SafeHandles.SafeWaitHandle]::new($h.Box.ThreadHandle, $true)
+                        $h.Box.ThreadHandle = [IntPtr]::Zero   # now owned (and closed) by $w
+                        $exited = $w.WaitOne(10000)
+                    } finally { $w.Dispose() }
+                }
+                if (-not $exited) { Stop-MutexHolder $h; throw 'mutex holder thread did not exit' }
             }
             return $h
         }
@@ -423,6 +442,11 @@ Describe 'CleanMgr journal and lock' {
             try { $null = $Holder.Release.Set() } catch { }
             try { if ($Holder.Async -and $Holder.Async.AsyncWaitHandle.WaitOne(10000)) { $null = $Holder.Ps.EndInvoke($Holder.Async) } } catch { }
             try { if ($Holder.Box.Mutex) { $Holder.Box.Mutex.Dispose() } } catch { }
+            try {
+                if ($Holder.Box.ThreadHandle -and $Holder.Box.ThreadHandle -ne [IntPtr]::Zero) {
+                    [Microsoft.Win32.SafeHandles.SafeWaitHandle]::new($Holder.Box.ThreadHandle, $true).Dispose()
+                }
+            } catch { }
             foreach ($d in $Holder.Ps, $Holder.Rs, $Holder.Ready, $Holder.Release) { try { if ($d) { $d.Dispose() } } catch { } }
         }
     }
@@ -482,6 +506,50 @@ Describe 'CleanMgr journal and lock' {
             $r = Invoke-CleanMgrRun -Handlers @('Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal -LockName $lock -DryRun
             $r.Status | Should -Be 'DryRun'
         } finally { Stop-MutexHolder $holder }
+    }
+    It 'refuses, writes nothing and never starts cleanmgr when the lock cannot be opened' {
+        Mock -ModuleName DiskCleaner.CleanMgr Enter-CleanMgrLock { throw 'denied' }
+        $r = Invoke-CleanMgrRun -Handlers @('Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal -LockName $lock
+        $r.Status | Should -Be 'Refused'
+        $r.Detail | Should -Match 'denied'
+        Should -Invoke -ModuleName DiskCleaner.CleanMgr Start-CleanMgrProcess -Times 0 -Exactly
+        Get-Flag 'Active Setup Temp Folders' | Should -BeNullOrEmpty
+        Test-Path -LiteralPath $journal | Should -BeFalse
+    }
+    It 'moves the journal without the overwrite overload (Windows PowerShell 5.1 path, <Case>)' -ForEach @(
+        @{ Case = 'no journal yet'; Existing = $false }
+        @{ Case = 'journal replaced'; Existing = $true }
+    ) {
+        Mock -ModuleName DiskCleaner.CleanMgr Test-CleanMgrMoveOverwrite { $false }
+        $src = Join-Path $jdir 'j.json.tmp'
+        $dst = Join-Path $jdir 'j.json'
+        Set-Content -LiteralPath $src -Value 'new' -NoNewline
+        if ($Existing) { Set-Content -LiteralPath $dst -Value 'old' -NoNewline }
+        InModuleScope DiskCleaner.CleanMgr -Parameters @{ S = $src; D = $dst } { param($S, $D) Move-CleanMgrJournalFile -Source $S -Destination $D }
+        Should -Invoke -ModuleName DiskCleaner.CleanMgr Test-CleanMgrMoveOverwrite -Times 1 -Exactly
+        Get-Content -LiteralPath $dst -Raw | Should -Be 'new'
+        Test-Path -LiteralPath $src | Should -BeFalse
+    }
+    It 'runs with the Windows PowerShell 5.1 journal move' {
+        Mock -ModuleName DiskCleaner.CleanMgr Test-CleanMgrMoveOverwrite { $false }
+        $r = Invoke-CleanMgrRun -Handlers @('Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal -LockName $lock
+        $r.Status | Should -Be 'Done'
+        $calls.Count | Should -Be 1
+        Should -Invoke -ModuleName DiskCleaner.CleanMgr Test-CleanMgrMoveOverwrite -Times 1 -Exactly
+        Test-Path -LiteralPath $journal | Should -BeFalse
+    }
+    It 'notes the free space when only the second read fails' {
+        $n = @{ Reads = 0 }
+        Mock -ModuleName DiskCleaner.CleanMgr Get-SystemDriveFreeBytes {
+            $n.Reads++
+            if ($n.Reads -gt 1) { throw 'drive gone' }
+            [int64]1000
+        }.GetNewClosure()
+        $r = Invoke-CleanMgrRun -Handlers @('Active Setup Temp Folders') -KeyRoot $keyRoot -JournalPath $journal -LockName $lock
+        $r.Status | Should -Be 'Done'
+        $r.FreedBytes | Should -Be 0
+        $r.Detail | Should -Match 'free space could not be measured'
+        $n.Reads | Should -Be 2
     }
     It 'still runs and restores when the free space cannot be read' {
         Mock -ModuleName DiskCleaner.CleanMgr Get-SystemDriveFreeBytes { throw 'drive gone' }
