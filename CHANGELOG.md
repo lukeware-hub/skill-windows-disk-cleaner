@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0
+
+Renamed to `skill-windows-disk-cleaner` (repo, marketplace and plugin). Install with
+`claude plugin install skill-windows-disk-cleaner@skill-windows-disk-cleaner`. README rewritten (EN and pt-BR).
+
 ## 0.4.0
 
 Windows junk cleanup under a no-impact rule.

@@ -1,5 +1,16 @@
 {
-  "name": "windows-disk-cleaner",
-  "owner": { "name": "lukeware-hub" },
-  "plugins": [{ "name": "windows-disk-cleaner", "source": "./" }]
+  "name": "skill-windows-disk-cleaner",
+  "owner": {
+    "name": "lukeware-hub"
+  },
+  "plugins": [
+    {
+      "name": "skill-windows-disk-cleaner",
+      "source": "./",
+      "version": "0.5.0"
+    }
+  ],
+  "metadata": {
+    "description": "skill-windows-disk-cleaner: Skill that safely analyzes and frees disk space on Windows 11: Windows junk plus Docker Desktop and WSL; survey, risk report, estimate, explicit approval, audited deletion."
+  }
 }
