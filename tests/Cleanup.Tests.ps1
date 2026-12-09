@@ -344,3 +344,36 @@ Describe 'Restriction wiring through the analysis and cleanup scripts (custom pa
     ) { Test-Path -LiteralPath (Join-Path $inf $N) | Should -BeTrue }
     It 'cleanup keeps the approved root' { Test-Path -LiteralPath $inf | Should -BeTrue }
 }
+
+Describe 'Process exit code of the cleanup script' {
+    # Runs the real script in a child pwsh and reads its exit code, the way a caller that propagates
+    # $LASTEXITCODE sees it. Only -DryRun, only on a throw-away folder under the test root.
+    BeforeAll {
+        $base = New-TestRoot
+        $target = Join-Path $base 'junk'
+        New-TestFile -Path (Join-Path $target 'a.txt') -Size 100 | Out-Null
+        $run = Join-Path $base 'run'
+        New-Item -ItemType Directory -Path $run | Out-Null
+        $null = & pwsh -NoProfile -File (Join-Path $ScriptsDir 'Invoke-DiskAnalysis.ps1') -SkipBuiltIn -CustomPath $target -OutDir $run 2>&1
+        $planPath = Join-Path $run 'plan.json'
+        $item = @((Get-Content -LiteralPath $planPath -Raw | ConvertFrom-Json).Items) | Where-Object Path -like "$target*" | Select-Object -First 1
+
+        function Invoke-ChildCleanup([string]$Plan) {
+            $script = Join-Path $ScriptsDir 'Invoke-DiskCleanup.ps1'
+            $null = & pwsh -NoProfile -Command "& '$script' -PlanPath '$Plan' -Approve '$($item.Id)' -DryRun; exit `$LASTEXITCODE" 2>&1
+            return $LASTEXITCODE
+        }
+    }
+    AfterAll { Remove-TestRoot $base }
+
+    It 'exits 0 after a successful dry run on a non-git custom item' {
+        Invoke-ChildCleanup $planPath | Should -Be 0
+    }
+    It 'exits 1 when an item ends in Refused' {
+        $bad = Get-Content -LiteralPath $planPath -Raw | ConvertFrom-Json
+        ($bad.Items | Where-Object Id -eq $item.Id).Method = 'NoSuchMethod'
+        $badPath = Join-Path $run 'plan-bad.json'
+        $bad | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $badPath -Encoding UTF8
+        Invoke-ChildCleanup $badPath | Should -Be 1
+    }
+}

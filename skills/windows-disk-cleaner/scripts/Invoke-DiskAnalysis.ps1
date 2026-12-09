@@ -646,3 +646,4 @@ Write-Host ''
 Write-Host "Safe: $(Format-Bytes $safeTotal)  Attention: $(Format-Bytes $attTotal)  Items: $($items.Count)"
 Write-Host "PLAN=$(Join-Path $OutDir 'plan.json')"
 Write-Host "REPORT=$(Join-Path $OutDir 'report.md')"
+exit 0

@@ -164,6 +164,13 @@ Describe 'Get-GitSummary' {
     It 'returns Kind None for a folder without repos' {
         (Get-GitSummary -Path (Join-Path $root 'plain')).Kind | Should -Be 'None'
     }
+
+    It 'does not leak git exit code 128 into $LASTEXITCODE for a folder outside any repo' {
+        $global:LASTEXITCODE = 0
+        $null = Get-GitSummary -Path (Join-Path $root 'plain')
+        $LASTEXITCODE | Should -Not -Be 128
+        $LASTEXITCODE | Should -Be 0
+    }
 }
 
 Describe 'Git checks: ignored files, encoding, failures, state' {
