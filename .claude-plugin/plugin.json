@@ -1,6 +1,6 @@
 {
   "name": "skill-windows-disk-cleaner",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Skill that safely analyzes and frees disk space on Windows 11: Windows junk plus Docker Desktop and WSL; survey, risk report, estimate, explicit approval, audited deletion.",
   "author": {
     "name": "lukeware-hub"
