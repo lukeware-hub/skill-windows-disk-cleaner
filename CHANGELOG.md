@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.1
+
+Fixed: a successful cleanup or analysis could end with exit code 128, because git's 'not a repository' code leaked from Invoke-GitRead. The scripts now reset it and exit explicitly: cleanup exits 1 when an item ends in Error or Refused, otherwise 0 (PR #4).
+
 ## 0.5.0
 
 Renamed to `skill-windows-disk-cleaner` (repo, marketplace and plugin). Install with
