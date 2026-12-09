@@ -180,7 +180,7 @@ Write-Host "ESTIMATE_BYTES=$expected"
 if (-not $Confirmed -and -not $DryRun) {
     Write-Host 'Not executed: re-run with -Confirmed after the user confirms this estimate.' -ForegroundColor Yellow
     $audit.Dispose()
-    return
+    exit 0
 }
 
 $diskBefore = @{}; Get-FixedDisks | ForEach-Object { $diskBefore[$_.Drive] = $_.FreeBytes }
@@ -623,3 +623,4 @@ Write-Host "$mode finished. Freed (sum of deleted files): $(Format-Bytes $claime
 foreach ($d in $diskRows) { Write-Host ("  {0} free {1} -> {2} (delta {3})" -f $d.Drive, (Format-Bytes $d.FreeBefore), (Format-Bytes $d.FreeAfter), (Format-Bytes $d.Delta)) }
 Write-Host "RESULT=$(Join-Path $runDir "$name.json")"
 Write-Host "AUDIT=$(Join-Path $runDir 'audit.csv')"
+exit $(if ($script:unexpected -eq 0 -and -not @($results | Where-Object { $_.Status -in 'Error', 'Refused' })) { 0 } else { 1 })

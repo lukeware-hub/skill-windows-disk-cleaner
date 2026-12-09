@@ -626,6 +626,7 @@ function Invoke-GitRead {
     } finally {
         [Console]::OutputEncoding = $savedEnc
         foreach ($k in $vars.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k], 'Process') }
+        $global:LASTEXITCODE = 0   # git's own code (e.g. 128 outside a repo) is returned as Code, never left for the caller
     }
     return [pscustomobject]@{ Code = $code; Out = @($out); Err = @($err) }
 }
