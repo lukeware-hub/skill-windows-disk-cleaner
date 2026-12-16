@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.0
+
+Token cost: the skill is manual-only (`disable-model-invocation: true`, short description), so it never loads into a session unless `/windows-disk-cleaner` is typed. SKILL.md cut from 51 KB to 6 KB; catalog, help, guarantees, custom-path rules, phrases and maintenance moved to `references/`, read on demand. New cost rules: no subagents, never read `plan.json`/`audit.csv` whole.
+
 ## 0.5.1
 
 Fixed: a successful cleanup or analysis could end with exit code 128, because git's 'not a repository' code leaked from Invoke-GitRead. The scripts now reset it and exit explicitly: cleanup exits 1 when an item ends in Error or Refused, otherwise 0 (PR #4).

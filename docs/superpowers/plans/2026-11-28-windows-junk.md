@@ -1,6 +1,5 @@
 # Windows Junk Cleanup Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Add no-impact Windows junk items (`WIN-*` files, `CM-*` Disk Cleanup handlers) to the windows-disk-cleaner skill, with allowlist entries that are restricted by file pattern.
 
