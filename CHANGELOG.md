@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.1
+
+Fixed: the analysis stopped with an access-denied error when a system folder (DeliveryOptimization cache under ServiceProfiles) could not be read by a non-elevated session. Unreadable folders are now skipped (try/catch around the size measurement).
+
+
 ## 0.6.0
 
 Token cost: the skill is manual-only (`disable-model-invocation: true`, short description), so it never loads into a session unless `/windows-disk-cleaner` is typed. SKILL.md cut from 51 KB to 6 KB; catalog, help, guarantees, custom-path rules, phrases and maintenance moved to `references/`, read on demand. New cost rules: no subagents, never read `plan.json`/`audit.csv` whole.
