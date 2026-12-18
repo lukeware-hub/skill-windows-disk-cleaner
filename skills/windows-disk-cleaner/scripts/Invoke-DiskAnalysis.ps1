@@ -242,7 +242,7 @@ if (-not $SkipBuiltIn) {
                     $sum = [int64]0
                     foreach ($c in @("$env:SystemRoot\ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache",
                                      "$env:ProgramData\Microsoft\Windows\DeliveryOptimization\Cache")) {
-                        if (Test-Path -LiteralPath $c) { $sum += (Measure-Tree $c).Bytes }
+                        try { if (Test-Path -LiteralPath $c) { $sum += (Measure-Tree $c).Bytes } } catch { }
                     }
                     if ($sum -eq 0) { $skipItem = $true; break }
                     $base.SizeBytes = $sum
